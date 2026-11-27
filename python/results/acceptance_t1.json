@@ -1,0 +1,58 @@
+{
+  "args": {
+    "device": null,
+    "dtype": "float32",
+    "draft": "Qwen/Qwen2.5-0.5B-Instruct",
+    "target": "Qwen/Qwen2.5-1.5B-Instruct",
+    "max_new_tokens": 128,
+    "prompts_per_task": 5,
+    "gammas": [
+      4
+    ],
+    "temperature": 1.0
+  },
+  "rows": [
+    {
+      "gamma": 4,
+      "task": "code",
+      "alpha": 0.8747795414462081,
+      "tokens_per_pass": 4.444444444444445,
+      "predicted_tokens_per_pass": 3.8950255282297266,
+      "accepted_per_round_histogram": {
+        "0": 10,
+        "1": 6,
+        "2": 8,
+        "3": 6,
+        "4": 114
+      }
+    },
+    {
+      "gamma": 4,
+      "task": "math",
+      "alpha": 0.7104072398190046,
+      "tokens_per_pass": 3.78698224852071,
+      "predicted_tokens_per_pass": 2.8283132425482305,
+      "accepted_per_round_histogram": {
+        "0": 29,
+        "1": 16,
+        "2": 15,
+        "3": 11,
+        "4": 98
+      }
+    },
+    {
+      "gamma": 4,
+      "task": "chat",
+      "alpha": 0.44945054945054946,
+      "tokens_per_pass": 2.7705627705627704,
+      "predicted_tokens_per_pass": 1.7830543038165199,
+      "accepted_per_round_histogram": {
+        "0": 67,
+        "1": 57,
+        "2": 28,
+        "3": 20,
+        "4": 59
+      }
+    }
+  ]
+}

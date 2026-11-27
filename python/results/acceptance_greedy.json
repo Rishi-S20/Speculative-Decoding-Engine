@@ -1,0 +1,150 @@
+{
+  "args": {
+    "device": null,
+    "dtype": "float32",
+    "draft": "Qwen/Qwen2.5-0.5B-Instruct",
+    "target": "Qwen/Qwen2.5-1.5B-Instruct",
+    "max_new_tokens": 128,
+    "prompts_per_task": 5,
+    "gammas": [
+      2,
+      4,
+      8
+    ],
+    "temperature": 0.0
+  },
+  "rows": [
+    {
+      "gamma": 2,
+      "task": "code",
+      "alpha": 0.9175946547884187,
+      "tokens_per_pass": 2.807017543859649,
+      "predicted_tokens_per_pass": 2.7595746052846954,
+      "accepted_per_round_histogram": {
+        "0": 13,
+        "1": 18,
+        "2": 197
+      }
+    },
+    {
+      "gamma": 2,
+      "task": "math",
+      "alpha": 0.8766233766233766,
+      "tokens_per_pass": 2.723404255319149,
+      "predicted_tokens_per_pass": 2.645091921065947,
+      "accepted_per_round_histogram": {
+        "0": 25,
+        "1": 15,
+        "2": 195
+      }
+    },
+    {
+      "gamma": 2,
+      "task": "chat",
+      "alpha": 0.6531007751937985,
+      "tokens_per_pass": 2.301158301158301,
+      "predicted_tokens_per_pass": 2.0796413977525394,
+      "accepted_per_round_histogram": {
+        "0": 59,
+        "1": 63,
+        "2": 137
+      }
+    },
+    {
+      "gamma": 4,
+      "task": "code",
+      "alpha": 0.8573913043478261,
+      "tokens_per_pass": 4.35374149659864,
+      "predicted_tokens_per_pass": 3.7631977111665553,
+      "accepted_per_round_histogram": {
+        "0": 14,
+        "1": 7,
+        "2": 6,
+        "3": 6,
+        "4": 114
+      }
+    },
+    {
+      "gamma": 4,
+      "task": "math",
+      "alpha": 0.8232323232323232,
+      "tokens_per_pass": 4.23841059602649,
+      "predicted_tokens_per_pass": 3.518150579633368,
+      "accepted_per_round_histogram": {
+        "0": 17,
+        "1": 9,
+        "2": 4,
+        "3": 12,
+        "4": 109
+      }
+    },
+    {
+      "gamma": 4,
+      "task": "chat",
+      "alpha": 0.5114503816793893,
+      "tokens_per_pass": 3.0303030303030303,
+      "predicted_tokens_per_pass": 1.9752427064318294,
+      "accepted_per_round_histogram": {
+        "0": 48,
+        "1": 47,
+        "2": 23,
+        "3": 11,
+        "4": 69
+      }
+    },
+    {
+      "gamma": 8,
+      "task": "code",
+      "alpha": 0.7787234042553192,
+      "tokens_per_pass": 7.032967032967033,
+      "predicted_tokens_per_pass": 4.043333113178521,
+      "accepted_per_round_histogram": {
+        "0": 6,
+        "1": 7,
+        "2": 3,
+        "3": 3,
+        "4": 6,
+        "5": 4,
+        "6": 4,
+        "7": 5,
+        "8": 53
+      }
+    },
+    {
+      "gamma": 8,
+      "task": "math",
+      "alpha": 0.7122207621550591,
+      "tokens_per_pass": 6.530612244897959,
+      "predicted_tokens_per_pass": 3.3110261242093437,
+      "accepted_per_round_histogram": {
+        "0": 10,
+        "1": 7,
+        "2": 2,
+        "3": 10,
+        "4": 6,
+        "5": 5,
+        "6": 5,
+        "7": 2,
+        "8": 51
+      }
+    },
+    {
+      "gamma": 8,
+      "task": "chat",
+      "alpha": 0.3245679939894816,
+      "tokens_per_pass": 3.5562130177514795,
+      "predicted_tokens_per_pass": 1.4804747473175282,
+      "accepted_per_round_histogram": {
+        "0": 44,
+        "1": 43,
+        "2": 20,
+        "3": 10,
+        "4": 15,
+        "5": 7,
+        "6": 5,
+        "7": 6,
+        "8": 19
+      }
+    }
+  ]
+}
