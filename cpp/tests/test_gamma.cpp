@@ -73,3 +73,22 @@ TEST(AdaptiveGamma, GreedyOutputUnchanged) {
   EXPECT_EQ(speculative_generate(drafter, *target, prompt, cfg, &st), want);
   EXPECT_EQ(st.gamma_per_round.size(), st.accepted_per_round.size());
 }
+
+TEST(ModelDrafter, StopsWhenUnsure) {
+  auto target = specdec::testing::tiny_model(10);
+  auto draft_model = specdec::testing::tiny_model(11);
+  std::vector<int32_t> prompt = {3, 14, 15, 9, 26};
+  auto want = greedy_generate(*target, prompt, 40);
+  SpecConfig cfg;
+  cfg.gamma = 6;
+  cfg.max_new_tokens = 40;
+  for (double threshold : {0.0, 0.3, 1.01}) {
+    ModelDrafter drafter(*draft_model, threshold);
+    SpecStats st;
+    EXPECT_EQ(speculative_generate(drafter, *target, prompt, cfg, &st), want) << threshold;
+    int longest = 0;
+    for (int g : st.gamma_per_round) longest = std::max(longest, g);
+    if (threshold == 0.0) EXPECT_EQ(longest, 6);
+    if (threshold > 1.0) EXPECT_EQ(longest, 1);  // always "unsure": one draft per round
+  }
+}
