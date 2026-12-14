@@ -9,7 +9,7 @@ the reference it is checked against.
 | 2. Target model forward pass (CPU) | ✅ matches transformers to ~1e-4, greedy output identical |
 | 2. CUDA backend (cuBLAS + own kernels, f32 or bf16 weights) | ✍️ written and compiles (CI checks the build), **not yet run on a GPU**; see [Running on a GPU](#running-on-a-rented-gpu) |
 | 3. Speculative loop (greedy + rejection sampling) | ✅ same output and same per-round acceptance as the Python loop |
-| 4. KV cache rollback | basic version done (`truncate_cache`, `CachedSequence`); paged cache later |
+| 4. KV cache rollback | ✅ paged KV cache on CPU (blocks freed on rollback), fuzz-tested at every block boundary; CUDA keeps a contiguous cache with the same rollback |
 | 5–7. N-gram drafter, adaptive γ, advanced | ⏳ |
 
 ## Build and test (Mac or Linux)
@@ -175,6 +175,7 @@ Read in this order:
 | `src/ops_cpu.cpp` | The kernels: `linear` (threaded SIMD loop that reads each weight row once for up to 4 tokens, or BLAS for ≥ 16 rows), `rmsnorm`, `rope` (Hugging Face "rotate half" layout), `attention`, `silu_mul`, `softmax`, `argmax`. |
 | `src/cuda/cuda_model.cu` | The same forward pass on the GPU: cuBLAS `GemmEx` for the matmuls (f32, or bf16 weights with f32 accumulation), small kernels for embedding, RMSNorm, RoPE + KV-cache write, attention, SwiGLU. |
 | `src/load.cpp` | `load_model(dir, "cpu" or "cuda", "f32" or "bf16")`. |
+| `src/kv_cache.cpp` | The paged KV cache: block pool, block table, free list. |
 | `src/safetensors.cpp` | Memory-maps `.safetensors` files and converts BF16/F16 weights to float32. |
 | `src/json.cpp` | A small JSON parser for safetensors headers, `config.json` and the reference data. |
 | `src/thread_pool.cpp` | A persistent worker pool with `parallel_for`. |
@@ -193,10 +194,18 @@ Read in this order:
   once gives the same logits as feeding them one by one
   (`TinyModel.BatchedEqualsOneAtATime`). That is what lets the target check
   γ drafts in one pass.
-- **Rollback.** `truncate_cache(len)` just moves the length back; stale
-  entries are overwritten by the next `forward()`.
-  `TinyModel.TruncateForgetsDroppedTokens` checks that this equals never
-  having seen the dropped tokens.
+- **Rollback (step 4).** The CPU model stores keys and values in a
+  `PagedKvCache` (`kv_cache.h`): 16-token blocks from a shared pool, plus a
+  block table. `truncate_cache(len)` returns every block past `len` to the
+  free list, and attention reads rows through the block table. The tests in
+  `test_rollback.cpp` do random walks of "feed 1–6 tokens" / "roll back to a
+  random length" with block sizes 1 to 64. After every feed, the logits must
+  equal a fresh model that only saw the current sequence. Freed blocks are
+  filled with NaN in these tests, so freeing a block too early fails loudly
+  instead of passing because the same block was handed straight back. I
+  checked this by planting a floor-instead-of-ceil bug, which the tests
+  caught. The CUDA backend keeps a contiguous cache, where rollback only moves
+  the length back. A random-walk test checks it against the CPU model.
 - **float32 everywhere** for now, so the greedy exactness test is reliable
   (the plan's fp16 near-tie pitfall). Weights are stored as BF16 on disk and
   converted exactly at load time, which doubles memory (6 GB for the 1.5B).
