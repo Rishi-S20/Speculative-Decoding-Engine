@@ -96,6 +96,8 @@ add_executable(specdec_generate tools/generate.cpp)
 target_link_libraries(specdec_generate PRIVATE specdec)
 add_executable(specdec_speculative tools/speculative.cpp)
 target_link_libraries(specdec_speculative PRIVATE specdec)
+add_executable(specdec_bench tools/bench.cpp)
+target_link_libraries(specdec_bench PRIVATE specdec)
 
 # ---------------------------------------------------------------- tests
 if(SPECDEC_BUILD_TESTS)
