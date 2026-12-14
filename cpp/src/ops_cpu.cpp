@@ -187,9 +187,17 @@ void softmax(float* x, int n) {
 
 void attention(const float* q, const float* k_cache, const float* v_cache, int n, int past,
                int num_heads, int num_kv_heads, int head_dim, float* out) {
+  KvView kv;
+  kv.k = k_cache;
+  kv.v = v_cache;
+  kv.kv_dim = num_kv_heads * head_dim;
+  attention(q, kv, n, past, num_heads, num_kv_heads, head_dim, out);
+}
+
+void attention(const float* q, const KvView& kv, int n, int past, int num_heads, int num_kv_heads,
+               int head_dim, float* out) {
   const int group = num_heads / num_kv_heads;
   const int64_t q_stride = static_cast<int64_t>(num_heads) * head_dim;
-  const int64_t kv_stride = static_cast<int64_t>(num_kv_heads) * head_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   // One task per (token, head) pair; batch them so each chunk has real work.
   const int64_t work_per_task = static_cast<int64_t>(past + n) * head_dim * 2;
@@ -203,12 +211,12 @@ void attention(const float* q, const float* k_cache, const float* v_cache, int n
       const int len = past + i + 1;  // causal: see self and everything before
       const float* qi = q + i * q_stride + static_cast<int64_t>(h) * head_dim;
       for (int s = 0; s < len; ++s)
-        scores[s] = dot(qi, k_cache + s * kv_stride + static_cast<int64_t>(kvh) * head_dim, head_dim) * scale;
+        scores[s] = dot(qi, kv.k_row(s) + static_cast<int64_t>(kvh) * head_dim, head_dim) * scale;
       softmax(scores.data(), len);
       float* o = out + i * q_stride + static_cast<int64_t>(h) * head_dim;
       std::fill(o, o + head_dim, 0.f);
       for (int s = 0; s < len; ++s) {
-        const float* vs = v_cache + s * kv_stride + static_cast<int64_t>(kvh) * head_dim;
+        const float* vs = kv.v_row(s) + static_cast<int64_t>(kvh) * head_dim;
         const float p = scores[s];
         for (int d = 0; d < head_dim; ++d) o[d] += p * vs[d];
       }

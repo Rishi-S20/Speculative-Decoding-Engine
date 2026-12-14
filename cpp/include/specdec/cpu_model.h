@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "specdec/config.h"
+#include "specdec/kv_cache.h"
 #include "specdec/model.h"
 
 namespace specdec {
@@ -24,14 +25,15 @@ class CpuModel : public Model {
   using WeightFn =
       std::function<std::vector<float>(const std::string& name, const std::vector<int64_t>& shape)>;
 
-  CpuModel(ModelConfig config, const WeightFn& weights);
+  // kv_block_size: token rows per KV-cache block (see kv_cache.h).
+  CpuModel(ModelConfig config, const WeightFn& weights, int kv_block_size = 16);
 
   // Load from a Hugging Face model directory (config.json + *.safetensors).
   static std::unique_ptr<CpuModel> load(const std::string& dir);
 
   const ModelConfig& config() const override { return cfg_; }
   Logits forward(std::span<const int32_t> tokens, int num_logits = -1) override;
-  int cache_len() const override { return cache_len_; }
+  int cache_len() const override { return kv_.length(); }
   void truncate_cache(int len) override;
 
   // Like forward(), and also returns the residual stream for each new token
@@ -43,6 +45,8 @@ class CpuModel : public Model {
                                     std::vector<std::vector<float>>* hidden_states);
 
   size_t weight_bytes() const;
+  const PagedKvCache& kv_cache() const { return kv_; }
+  PagedKvCache& kv_cache() { return kv_; }
 
  private:
   struct Layer {
@@ -53,19 +57,14 @@ class CpuModel : public Model {
     std::vector<float> mlp_norm;   // [hidden]
     std::vector<float> wgate_up;   // [2*intermediate, hidden]  gate, up stacked
     std::vector<float> wdown;      // [hidden, intermediate]
-    std::vector<float> k_cache;    // [capacity, kv_dim]
-    std::vector<float> v_cache;    // [capacity, kv_dim]
   };
-
-  void ensure_capacity(int len);
 
   ModelConfig cfg_;
   std::vector<float> embed_;    // [vocab, hidden]
   std::vector<float> norm_;     // [hidden]
   std::vector<float> lm_head_;  // [vocab, hidden]; empty when tied to embed_
   std::vector<Layer> layers_;
-  int cache_len_ = 0;
-  int capacity_ = 0;
+  PagedKvCache kv_;
 };
 
 }  // namespace specdec

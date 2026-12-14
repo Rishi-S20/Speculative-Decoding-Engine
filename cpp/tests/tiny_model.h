@@ -49,8 +49,9 @@ inline CpuModel::WeightFn tiny_weights(uint32_t seed, float scale = 0.3f) {
   };
 }
 
-inline std::unique_ptr<CpuModel> tiny_model(uint32_t seed = 0, int vocab = 61, float scale = 0.3f) {
-  return std::make_unique<CpuModel>(tiny_config(vocab), tiny_weights(seed, scale));
+inline std::unique_ptr<CpuModel> tiny_model(uint32_t seed = 0, int vocab = 61, float scale = 0.3f,
+                                            int kv_block_size = 16) {
+  return std::make_unique<CpuModel>(tiny_config(vocab), tiny_weights(seed, scale), kv_block_size);
 }
 
 }  // namespace specdec::testing
