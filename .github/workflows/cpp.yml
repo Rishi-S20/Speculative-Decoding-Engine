@@ -1,0 +1,24 @@
+name: C++ engine
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build cpp/build -j 4
+      # Unit tests only: the reference tests need the 4 GB of Qwen weights
+      # and skip themselves when the models are not there.
+      - name: Test
+        run: ctest --test-dir cpp/build --output-on-failure

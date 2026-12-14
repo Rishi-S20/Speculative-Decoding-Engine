@@ -1,0 +1,100 @@
+cmake_minimum_required(VERSION 3.20)
+project(specdec LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(SPECDEC_USE_BLAS "Use a BLAS library for matrix multiplies (Accelerate on macOS, OpenBLAS etc. on Linux) if one is found" ON)
+option(SPECDEC_NATIVE "Optimise for this machine's CPU (-march=native / -mcpu=native)" ON)
+option(SPECDEC_BUILD_TESTS "Build the GoogleTest suite" ON)
+
+# ---------------------------------------------------------------- library
+add_library(specdec
+  src/json.cpp
+  src/safetensors.cpp
+  src/config.cpp
+  src/thread_pool.cpp
+  src/ops_cpu.cpp
+  src/cpu_model.cpp
+  src/generate.cpp
+)
+target_include_directories(specdec PUBLIC include)
+target_compile_options(specdec PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>)
+
+find_package(Threads REQUIRED)
+target_link_libraries(specdec PUBLIC Threads::Threads)
+
+if(SPECDEC_NATIVE)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-march=native" HAS_MARCH_NATIVE)
+  check_cxx_compiler_flag("-mcpu=native" HAS_MCPU_NATIVE)
+  if(HAS_MARCH_NATIVE)
+    target_compile_options(specdec PRIVATE -march=native)
+  elseif(HAS_MCPU_NATIVE)
+    target_compile_options(specdec PRIVATE -mcpu=native)
+  endif()
+endif()
+
+set(SPECDEC_BLAS_BACKEND "none")
+if(SPECDEC_USE_BLAS)
+  if(APPLE)
+    find_library(ACCELERATE_FRAMEWORK Accelerate)
+    if(ACCELERATE_FRAMEWORK)
+      target_link_libraries(specdec PRIVATE ${ACCELERATE_FRAMEWORK})
+      target_compile_definitions(specdec PRIVATE SPECDEC_HAVE_CBLAS SPECDEC_ACCELERATE ACCELERATE_NEW_LAPACK)
+      set(SPECDEC_BLAS_BACKEND "Accelerate")
+    endif()
+  else()
+    set(BLA_VENDOR OpenBLAS)
+    find_package(BLAS QUIET)
+    find_path(CBLAS_INCLUDE_DIR NAMES cblas.h PATH_SUFFIXES openblas)
+    if(BLAS_FOUND AND CBLAS_INCLUDE_DIR)
+      target_link_libraries(specdec PRIVATE ${BLAS_LIBRARIES})
+      target_include_directories(specdec PRIVATE ${CBLAS_INCLUDE_DIR})
+      target_compile_definitions(specdec PRIVATE SPECDEC_HAVE_CBLAS)
+      set(SPECDEC_BLAS_BACKEND "OpenBLAS")
+    endif()
+  endif()
+endif()
+message(STATUS "specdec: BLAS backend = ${SPECDEC_BLAS_BACKEND}")
+
+# ---------------------------------------------------------------- tools
+add_executable(specdec_generate tools/generate.cpp)
+target_link_libraries(specdec_generate PRIVATE specdec)
+
+# ---------------------------------------------------------------- tests
+if(SPECDEC_BUILD_TESTS)
+  # Use an installed GoogleTest (brew install googletest / apt install
+  # libgtest-dev) if there is one, else download it.
+  find_package(GTest QUIET)
+  if(NOT GTest_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(googletest
+      URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+  endif()
+
+  enable_testing()
+  add_executable(specdec_tests
+    tests/test_json.cpp
+    tests/test_safetensors.cpp
+    tests/test_ops.cpp
+    tests/test_tiny_model.cpp
+    tests/test_reference.cpp
+  )
+  target_link_libraries(specdec_tests PRIVATE specdec GTest::gtest_main)
+  target_compile_definitions(specdec_tests PRIVATE
+    SPECDEC_REFERENCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../python/reference_data")
+  include(GoogleTest)
+  gtest_discover_tests(specdec_tests DISCOVERY_TIMEOUT 60)
+endif()
