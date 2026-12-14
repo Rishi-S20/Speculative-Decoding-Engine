@@ -1,0 +1,50 @@
+// Qwen2 / Llama decoder on an NVIDIA GPU (CUDA kernels + cuBLAS).
+//
+// Same maths and same Model interface as CpuModel; only built when CMake is
+// configured with -DSPECDEC_CUDA=ON. This header has no CUDA includes, so
+// plain C++ code can use it.
+//
+// Weights can live on the GPU as float32 (exact comparisons against the
+// Python reference; 1.5B needs ~6 GB) or bfloat16 (half the memory, needed
+// for a 7B target on a 24 GB card). Activations, the KV cache and all
+// reductions are float32 either way.
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "specdec/cpu_model.h"  // for CpuModel::WeightFn
+#include "specdec/model.h"
+
+namespace specdec {
+
+enum class WeightType { F32, BF16 };
+
+class CudaModel : public Model {
+ public:
+  CudaModel(ModelConfig config, const CpuModel::WeightFn& weights, WeightType wtype, int device = 0);
+  ~CudaModel() override;
+
+  static std::unique_ptr<CudaModel> load(const std::string& dir, WeightType wtype = WeightType::BF16,
+                                         int device = 0);
+  // True if the CUDA runtime finds at least one GPU.
+  static bool device_available();
+
+  const ModelConfig& config() const override;
+  Logits forward(std::span<const int32_t> tokens, int num_logits = -1) override;
+  int cache_len() const override;
+  void truncate_cache(int len) override;
+
+  // As CpuModel::forward_with_hidden_states (copies each layer's output back).
+  Logits forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
+                                    std::vector<std::vector<float>>* hidden_states);
+
+  size_t weight_bytes() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace specdec

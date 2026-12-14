@@ -1,0 +1,56 @@
+// The speculative decoding loop (roadmap step 3).
+//
+// Each round:
+//   1. DRAFT   the drafter proposes up to γ tokens d_1..d_γ.
+//   2. VERIFY  the target reads [uncached tokens.., d_1..d_γ] in ONE forward
+//              pass and returns γ+1 rows of logits.
+//   3. ACCEPT  verify_greedy / verify_sample decide how many drafts to keep
+//              and which token comes next (correction or bonus).
+//   4. ROLLBACK both KV caches drop the rejected drafts (done lazily by
+//              CachedSequence at the start of the next feed).
+// So a round emits between 1 and γ+1 tokens per target pass.
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "specdec/drafter.h"
+#include "specdec/model.h"
+
+namespace specdec {
+
+struct SpecConfig {
+  int gamma = 4;
+  double temperature = 0;  // 0 = greedy (output equals plain greedy decoding)
+  int max_new_tokens = 128;
+  std::vector<int> eos_ids;
+  uint64_t seed = 0;
+};
+
+struct SpecStats {
+  int rounds = 0;    // target forward passes after the prompt
+  int drafted = 0;   // draft tokens proposed
+  int accepted = 0;  // draft tokens accepted
+  std::vector<int> accepted_per_round;
+  double draft_seconds = 0;
+  double target_seconds = 0;  // includes the prompt prefill
+  int generated = 0;
+
+  // α: fraction of draft tokens the target accepted.
+  double acceptance_rate() const { return drafted ? double(accepted) / drafted : 0; }
+  // Mean tokens emitted per target pass.
+  double tokens_per_round() const { return rounds ? double(accepted + rounds) / rounds : 0; }
+  double tokens_per_second() const {
+    double t = draft_seconds + target_seconds;
+    return t > 0 ? generated / t : 0;
+  }
+};
+
+// Generate up to cfg.max_new_tokens tokens after `prompt`. Returns only the
+// new tokens. Resets the target model's cache and the drafter first.
+std::vector<int32_t> speculative_generate(Drafter& drafter, Model& target,
+                                          std::span<const int32_t> prompt, const SpecConfig& cfg,
+                                          SpecStats* stats = nullptr);
+
+}  // namespace specdec
