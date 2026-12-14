@@ -31,6 +31,7 @@ add_library(specdec
   src/speculative.cpp
   src/load.cpp
   src/kv_cache.cpp
+  src/ngram_drafter.cpp
 )
 target_include_directories(specdec PUBLIC include)
 target_compile_options(specdec PRIVATE
@@ -95,6 +96,8 @@ add_executable(specdec_generate tools/generate.cpp)
 target_link_libraries(specdec_generate PRIVATE specdec)
 add_executable(specdec_speculative tools/speculative.cpp)
 target_link_libraries(specdec_speculative PRIVATE specdec)
+add_executable(specdec_bench tools/bench.cpp)
+target_link_libraries(specdec_bench PRIVATE specdec)
 
 # ---------------------------------------------------------------- tests
 if(SPECDEC_BUILD_TESTS)
@@ -120,6 +123,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_speculative.cpp
     tests/test_rollback.cpp
     tests/test_kv_cache.cpp
+    tests/test_ngram.cpp
     tests/test_reference.cpp
     tests/test_cuda.cpp
   )
