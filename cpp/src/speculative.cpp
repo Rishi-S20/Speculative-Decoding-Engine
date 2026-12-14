@@ -21,6 +21,7 @@ std::vector<int32_t> speculative_generate(Drafter& drafter, Model& target,
   const bool greedy = cfg.temperature <= 0;
   CachedSequence tgt(target);
   drafter.reset();
+  if (cfg.gamma_policy) cfg.gamma_policy->reset();
   std::vector<int32_t> seq(prompt.begin(), prompt.end());
   const size_t n_prompt = seq.size();
   auto generated = [&] { return static_cast<int>(seq.size() - n_prompt); };
@@ -30,12 +31,14 @@ std::vector<int32_t> speculative_generate(Drafter& drafter, Model& target,
 
   while (generated() < cfg.max_new_tokens) {
     // Never draft past the token budget: the round also emits one extra token.
-    const int g = std::max(0, std::min(cfg.gamma, cfg.max_new_tokens - generated() - 1));
+    const int want = cfg.gamma_policy ? cfg.gamma_policy->next_gamma() : cfg.gamma;
+    const int g = std::max(0, std::min(want, cfg.max_new_tokens - generated() - 1));
 
     // 1. DRAFT
     auto t0 = Clock::now();
     Draft draft = drafter.propose(seq, g, cfg.temperature, rng);
-    stats.draft_seconds += since(t0);
+    const double draft_s = since(t0);
+    stats.draft_seconds += draft_s;
     const int n_draft = static_cast<int>(draft.tokens.size());  // a drafter may propose fewer
 
     // 2. VERIFY: one target pass; keep the last n_draft+1 rows.
@@ -43,7 +46,8 @@ std::vector<int32_t> speculative_generate(Drafter& drafter, Model& target,
     std::vector<int32_t> candidate = seq;
     candidate.insert(candidate.end(), draft.tokens.begin(), draft.tokens.end());
     Logits logits = tgt.feed(candidate, n_draft + 1);
-    stats.target_seconds += since(t0);
+    const double target_s = since(t0);
+    stats.target_seconds += target_s;
 
     // 3. ACCEPT / REJECT
     VerifyResult v;
@@ -58,6 +62,8 @@ std::vector<int32_t> speculative_generate(Drafter& drafter, Model& target,
     stats.drafted += n_draft;
     stats.accepted += v.accepted;
     stats.accepted_per_round.push_back(v.accepted);
+    stats.gamma_per_round.push_back(n_draft);
+    if (cfg.gamma_policy) cfg.gamma_policy->observe(n_draft, v.accepted, draft_s, target_s);
 
     std::vector<int32_t> new_tokens(draft.tokens.begin(), draft.tokens.begin() + v.accepted);
     new_tokens.push_back(v.next);

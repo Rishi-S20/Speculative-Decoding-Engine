@@ -16,12 +16,16 @@
 #include <vector>
 
 #include "specdec/drafter.h"
+#include "specdec/gamma_policy.h"
 #include "specdec/model.h"
 
 namespace specdec {
 
 struct SpecConfig {
   int gamma = 4;
+  // When set, chooses γ each round instead of the fixed `gamma` above
+  // (reset() is called at the start of the generation).
+  GammaPolicy* gamma_policy = nullptr;
   double temperature = 0;  // 0 = greedy (output equals plain greedy decoding)
   int max_new_tokens = 128;
   std::vector<int> eos_ids;
@@ -33,6 +37,7 @@ struct SpecStats {
   int drafted = 0;   // draft tokens proposed
   int accepted = 0;  // draft tokens accepted
   std::vector<int> accepted_per_round;
+  std::vector<int> gamma_per_round;  // drafts actually proposed each round
   double draft_seconds = 0;
   double target_seconds = 0;  // includes the prompt prefill
   int generated = 0;
