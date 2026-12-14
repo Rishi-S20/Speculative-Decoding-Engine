@@ -25,8 +25,9 @@ std::vector<float> concat(std::initializer_list<std::vector<float>> parts) {
 
 }  // namespace
 
-CpuModel::CpuModel(ModelConfig config, const WeightFn& w) : cfg_(std::move(config)) {
-  cfg_.validate();
+CpuModel::CpuModel(ModelConfig config, const WeightFn& w, int kv_block_size)
+    : cfg_((config.validate(), std::move(config))),
+      kv_(cfg_.num_layers, cfg_.kv_dim(), kv_block_size) {
   const int64_t H = cfg_.hidden_size, I = cfg_.intermediate_size, V = cfg_.vocab_size;
   const int64_t Q = cfg_.q_dim(), KV = cfg_.kv_dim();
 
@@ -74,27 +75,13 @@ size_t CpuModel::weight_bytes() const {
   return n * sizeof(float);
 }
 
-void CpuModel::ensure_capacity(int len) {
-  if (len <= capacity_) return;
-  if (len > cfg_.max_position_embeddings)
-    throw std::runtime_error("CpuModel: sequence of " + std::to_string(len) +
-                             " tokens exceeds max_position_embeddings");
-  int cap = std::max({len, 2 * capacity_, 256});
-  cap = std::min(cap, cfg_.max_position_embeddings);
-  const size_t sz = static_cast<size_t>(cap) * cfg_.kv_dim();
-  for (auto& L : layers_) {
-    L.k_cache.resize(sz);
-    L.v_cache.resize(sz);
-  }
-  capacity_ = cap;
-}
-
 void CpuModel::truncate_cache(int len) {
-  if (len < 0 || len > cache_len_)
+  if (len < 0 || len > kv_.length())
     throw std::runtime_error("CpuModel::truncate_cache: " + std::to_string(len) +
-                             " is outside [0, " + std::to_string(cache_len_) + "]");
-  // The stale entries past `len` are simply overwritten by the next forward().
-  cache_len_ = len;
+                             " is outside [0, " + std::to_string(kv_.length()) + "]");
+  // Frees whole blocks past `len`; rows left in the last kept block are
+  // overwritten by the next forward().
+  kv_.truncate(len);
 }
 
 Logits CpuModel::forward(std::span<const int32_t> tokens, int num_logits) {
@@ -109,8 +96,10 @@ Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int
 
   const int H = cfg_.hidden_size, I = cfg_.intermediate_size, V = cfg_.vocab_size;
   const int Q = cfg_.q_dim(), KV = cfg_.kv_dim(), QKV = Q + 2 * KV;
-  const int past = cache_len_;
-  ensure_capacity(past + n);
+  const int past = kv_.length();
+  if (past + n > cfg_.max_position_embeddings)
+    throw std::runtime_error("CpuModel: sequence of " + std::to_string(past + n) +
+                             " tokens exceeds max_position_embeddings");
 
   std::vector<int> positions(n);
   for (int i = 0; i < n; ++i) positions[i] = past + i;
@@ -120,6 +109,11 @@ Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int
   for (int i = 0; i < n; ++i) {
     const int t = tokens[i];
     if (t < 0 || t >= V) throw std::runtime_error("CpuModel::forward: token id " + std::to_string(t) + " out of range");
+  }
+  // All inputs are valid: claim cache rows past..past+n-1 (may move the pool).
+  kv_.resize(past + n);
+  for (int i = 0; i < n; ++i) {
+    const int t = tokens[i];
     std::memcpy(&x[static_cast<size_t>(i) * H], &embed_[static_cast<size_t>(t) * H], H * sizeof(float));
   }
   if (hidden_states) {
@@ -142,21 +136,20 @@ Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int
     ops::rmsnorm(x.data(), L.attn_norm.data(), n, H, cfg_.rms_norm_eps, h.data());
     ops::linear(h.data(), n, H, L.wqkv.data(), L.bqkv.empty() ? nullptr : L.bqkv.data(), QKV, qkv.data());
 
-    // Split the fused output; keys/values go straight into the cache at
-    // rows past..past+n-1.
-    float* kc = L.k_cache.data() + static_cast<size_t>(past) * KV;
-    float* vc = L.v_cache.data() + static_cast<size_t>(past) * KV;
+    // Split the fused output; keys/values go straight into the cache rows
+    // for positions past..past+n-1 (which may sit in different blocks).
     for (int i = 0; i < n; ++i) {
       const float* row = &qkv[static_cast<size_t>(i) * QKV];
+      float* kc = kv_.k_row(l, past + i);
       std::memcpy(&q[static_cast<size_t>(i) * Q], row, Q * sizeof(float));
-      std::memcpy(kc + static_cast<size_t>(i) * KV, row + Q, KV * sizeof(float));
-      std::memcpy(vc + static_cast<size_t>(i) * KV, row + Q + KV, KV * sizeof(float));
+      std::memcpy(kc, row + Q, KV * sizeof(float));
+      std::memcpy(kv_.v_row(l, past + i), row + Q + KV, KV * sizeof(float));
+      ops::rope(kc, 1, cfg_.num_kv_heads, cfg_.head_dim, &positions[i], cfg_.rope_theta);
     }
     ops::rope(q.data(), n, cfg_.num_heads, cfg_.head_dim, positions.data(), cfg_.rope_theta);
-    ops::rope(kc, n, cfg_.num_kv_heads, cfg_.head_dim, positions.data(), cfg_.rope_theta);
 
-    ops::attention(q.data(), L.k_cache.data(), L.v_cache.data(), n, past, cfg_.num_heads,
-                   cfg_.num_kv_heads, cfg_.head_dim, att.data());
+    ops::attention(q.data(), kv_.view(l), n, past, cfg_.num_heads, cfg_.num_kv_heads,
+                   cfg_.head_dim, att.data());
     ops::linear(att.data(), n, Q, L.wo.data(), nullptr, H, proj.data());
     ops::add_inplace(x.data(), proj.data(), static_cast<int64_t>(n) * H);
 
@@ -172,7 +165,6 @@ Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int
 
     if (hidden_states) hidden_states->push_back(x);
   }
-  cache_len_ = past + n;
 
   // Final norm + lm_head, only for the rows the caller wants.
   const int first = n - num_logits;

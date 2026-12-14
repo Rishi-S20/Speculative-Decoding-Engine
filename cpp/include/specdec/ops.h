@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <span>
 
+#include "specdec/kv_cache.h"
+
 namespace specdec::ops {
 
 // y[n, out] = x[n, in] · w[out, in]ᵀ (+ bias[out]).
@@ -42,6 +44,10 @@ void softmax(float* x, int n);
 // positions 0..past+i. Query head h uses key/value head h / (num_heads / num_kv_heads).
 void attention(const float* q, const float* k_cache, const float* v_cache, int n, int past,
                int num_heads, int num_kv_heads, int head_dim, float* out);
+
+// Same, reading keys/values through a (possibly paged) KvView.
+void attention(const float* q, const KvView& kv, int n, int past, int num_heads, int num_kv_heads,
+               int head_dim, float* out);
 
 // x[i] += y[i]
 void add_inplace(float* x, const float* y, int64_t n);
