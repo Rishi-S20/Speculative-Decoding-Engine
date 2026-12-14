@@ -8,8 +8,8 @@ the reference it is checked against.
 |---|---|
 | 2. Target model forward pass (CPU) | ✅ matches transformers to ~1e-4, greedy output identical |
 | 2. CUDA backend | ⏳ next (needs a rented NVIDIA GPU to run) |
-| 3. Speculative loop | ⏳ |
-| 4. KV cache rollback | `truncate_cache()` exists and is tested; full step later |
+| 3. Speculative loop (greedy + rejection sampling) | ✅ same output and same per-round acceptance as the Python loop |
+| 4. KV cache rollback | basic version done (`truncate_cache`, `CachedSequence`); paged cache later |
 | 5–7. N-gram drafter, adaptive γ, advanced | ⏳ |
 
 ## Build and test (Mac or Linux)
@@ -61,6 +61,30 @@ Decode speed is about what PyTorch got on the same machine (~6 tokens/s for
 the 1.5B): one token reads all 6 GB of fp32 weights, so memory bandwidth is
 the limit. Your Mac will be faster.
 
+### Speculative decoding results (step 3)
+
+`ReferenceSpeculative.GreedyMatchesPythonRoundByRound` runs the 0.5B → 1.5B
+pair at γ = 4 on the 4 reference prompts. The output equals the target's
+greedy output, and the number of drafts accepted in **every round** equals
+what the Python loop recorded. The rejection-sampling rule is checked with
+chi-square tests: on the rule alone (any q gives the target's p, including
+the bonus token), and on the full loop with tiny models, where the joint
+distribution of the first two tokens must equal the target's exactly.
+
+Greedy, γ = 4, 128 new tokens, same 4-core x86 CPU, against plain greedy
+decoding with the 1.5B target in this engine (`specdec_speculative --baseline`):
+
+| Prompt | α | Tokens per target pass | Speedup | Python loop (step 1) |
+|---|---|---|---|---|
+| Code | 0.94 | 4.57 | **1.42×** | 1.27× |
+| Math | 0.85 | 4.27 | **1.50×** | 1.24× |
+| Raw "The capital of France is" | 0.58 | 3.28 | 1.11× | |
+| Chat | 0.49 | 2.91 | 0.97× | 0.88× |
+
+The draft takes about half the time. On a CPU the 0.5B costs about a third
+of the 1.5B per token, far above the plan's 10–20% rule of thumb. A 7B
+target on a GPU is where the speedup should grow.
+
 ### Generating text
 
 There is no tokenizer in C++ yet, so ids go in and out through a small Python
@@ -75,6 +99,15 @@ ids=$(python ../python/scripts/tokenize_prompt.py "Write a haiku about caches.")
 `specdec_generate` prints load time, the matmul backend, prefill time and
 decode tokens/s on stderr. `SPECDEC_THREADS=N` sets the thread count.
 
+Speculative decoding, compared against the target alone:
+
+```bash
+ids=$(python ../python/scripts/tokenize_prompt.py "Write a quicksort in C.")
+./build/specdec_speculative --draft ~/models/Qwen2.5-0.5B-Instruct \
+    --target ~/models/Qwen2.5-1.5B-Instruct --ids "$ids" --gamma 4 --max-new 128 --baseline
+# add --temperature 0.8 --seed 1 for rejection sampling
+```
+
 ## Code tour
 
 Read in this order:
@@ -83,12 +116,17 @@ Read in this order:
 |---|---|
 | `include/specdec/model.h` | The `Model` interface every backend implements: `forward(tokens, num_logits)` takes **several new tokens at once** (needed to verify γ drafts in one pass) and `truncate_cache(len)` forgets rejected drafts. |
 | `src/cpu_model.cpp` | The Qwen2 forward pass: embeddings → per layer RMSNorm, fused q/k/v projection (with bias), RoPE, grouped-query causal attention over the KV cache, o_proj, residual, RMSNorm, SwiGLU MLP, residual → final norm → tied lm_head. |
-| `src/ops_cpu.cpp` | The kernels: `linear` (threaded loop, or BLAS for ≥ 16 rows), `rmsnorm`, `rope` (Hugging Face "rotate half" layout), `attention`, `silu_mul`, `softmax`, `argmax`. |
+| `src/ops_cpu.cpp` | The kernels: `linear` (threaded SIMD loop that reads each weight row once for up to 4 tokens, or BLAS for ≥ 16 rows), `rmsnorm`, `rope` (Hugging Face "rotate half" layout), `attention`, `silu_mul`, `softmax`, `argmax`. |
 | `src/safetensors.cpp` | Memory-maps `.safetensors` files and converts BF16/F16 weights to float32. |
 | `src/json.cpp` | A small JSON parser for safetensors headers, `config.json` and the reference data. |
 | `src/thread_pool.cpp` | A persistent worker pool with `parallel_for`. |
-| `src/generate.cpp` | Plain greedy decoding (the baseline the speculative loop must reproduce). |
-| `tests/` | Unit tests (`test_ops`, `test_tiny_model` with random weights) and `test_reference.cpp`. |
+| `src/generate.cpp` | Plain greedy and sampling decoding (the baselines the speculative loop must reproduce). |
+| `src/speculative.cpp` | **The speculative loop**: draft → one target pass over γ+1 positions → accept/reject → (lazy) rollback. |
+| `src/verify.cpp` | `verify_greedy` and `verify_sample`, ported from `python/specdec/speculative.py`. |
+| `src/drafter.cpp` | The `Drafter` interface and `ModelDrafter` (a small model with its own KV cache). The n-gram drafter (step 5) will be a second implementation. |
+| `src/cached_sequence.cpp` | Keeps a model's KV cache in step with the sequence: keeps the common prefix, truncates rejected drafts, feeds only new tokens. |
+| `src/sampling.cpp` | Softmax with temperature (in double) and a seeded RNG that gives the same numbers on Mac and Linux. |
+| `tests/` | Unit tests (`test_ops`, `test_tiny_model` and `test_speculative` with random weights) and `test_reference.cpp`. |
 
 ### Things that matter for the later steps
 

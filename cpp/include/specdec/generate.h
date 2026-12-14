@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "specdec/model.h"
+#include "specdec/sampling.h"
 
 namespace specdec {
 
@@ -27,5 +28,11 @@ struct GenerateStats {
 std::vector<int32_t> greedy_generate(Model& model, std::span<const int32_t> prompt,
                                      int max_new_tokens, std::span<const int> eos_ids = {},
                                      GenerateStats* stats = nullptr);
+
+// Plain sampling at `temperature` (> 0), one token per forward pass. The
+// baseline whose output distribution speculative sampling must reproduce.
+std::vector<int32_t> sample_generate(Model& model, std::span<const int32_t> prompt,
+                                     int max_new_tokens, double temperature, Rng& rng,
+                                     std::span<const int> eos_ids = {});
 
 }  // namespace specdec

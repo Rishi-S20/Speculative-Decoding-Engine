@@ -23,6 +23,11 @@ add_library(specdec
   src/ops_cpu.cpp
   src/cpu_model.cpp
   src/generate.cpp
+  src/sampling.cpp
+  src/verify.cpp
+  src/cached_sequence.cpp
+  src/drafter.cpp
+  src/speculative.cpp
 )
 target_include_directories(specdec PUBLIC include)
 target_compile_options(specdec PRIVATE
@@ -68,6 +73,8 @@ message(STATUS "specdec: BLAS backend = ${SPECDEC_BLAS_BACKEND}")
 # ---------------------------------------------------------------- tools
 add_executable(specdec_generate tools/generate.cpp)
 target_link_libraries(specdec_generate PRIVATE specdec)
+add_executable(specdec_speculative tools/speculative.cpp)
+target_link_libraries(specdec_speculative PRIVATE specdec)
 
 # ---------------------------------------------------------------- tests
 if(SPECDEC_BUILD_TESTS)
@@ -90,6 +97,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_safetensors.cpp
     tests/test_ops.cpp
     tests/test_tiny_model.cpp
+    tests/test_speculative.cpp
     tests/test_reference.cpp
   )
   target_link_libraries(specdec_tests PRIVATE specdec GTest::gtest_main)

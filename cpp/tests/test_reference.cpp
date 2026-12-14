@@ -21,6 +21,7 @@
 #include "specdec/json.h"
 #include "specdec/ops.h"
 #include "specdec/safetensors.h"
+#include "specdec/speculative.h"
 
 using namespace specdec;
 namespace fs = std::filesystem;
@@ -181,3 +182,32 @@ TEST_P(Reference, TopLogitsPerStepMatch) {
 
 INSTANTIATE_TEST_SUITE_P(Qwen, Reference, ::testing::Values("draft", "target"),
                          [](const auto& info) { return info.param; });
+
+// Step 3 end to end: speculative greedy decoding with the real 0.5B draft and
+// 1.5B target must reproduce the target's greedy output AND accept exactly
+// the same number of drafts in every round as the Python loop did.
+TEST(ReferenceSpeculative, GreedyMatchesPythonRoundByRound) {
+  if (!fs::exists(kRef + "/reference.json")) GTEST_SKIP() << "no reference data";
+  CpuModel* draft = get_model("draft");
+  CpuModel* target = get_model("target");
+  if (!draft || !target) GTEST_SKIP() << "models not found under " << models_dir();
+  auto doc = json::parse_file(kRef + "/reference.json");
+  for (const auto& p : doc.at("prompts").as_array()) {
+    auto ids = to_i32(p.at("prompt_ids").as_int_vector());
+    auto want = to_i32(p.at("target_greedy").as_int_vector());
+    const auto& py = p.at("speculative");
+    SpecConfig cfg;
+    cfg.gamma = static_cast<int>(py.at("gamma").as_int());
+    cfg.max_new_tokens = static_cast<int>(want.size());
+    ModelDrafter drafter(*draft);
+    SpecStats st;
+    auto got = speculative_generate(drafter, *target, ids, cfg, &st);
+    const std::string task = p.at("task").as_string();
+    EXPECT_EQ(got, want) << task;
+    auto py_rounds = py.at("accepted_per_round").as_int_vector();
+    EXPECT_EQ(std::vector<int64_t>(st.accepted_per_round.begin(), st.accepted_per_round.end()), py_rounds) << task;
+    std::cout << "  " << task << ": alpha " << st.acceptance_rate() << " (python "
+              << py.at("acceptance_rate").as_number() << "), " << st.tokens_per_round()
+              << " tokens/round, " << st.tokens_per_second() << " tokens/s\n";
+  }
+}

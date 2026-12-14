@@ -38,4 +38,22 @@ std::vector<int32_t> greedy_generate(Model& model, std::span<const int32_t> prom
   return out;
 }
 
+std::vector<int32_t> sample_generate(Model& model, std::span<const int32_t> prompt,
+                                     int max_new_tokens, double temperature, Rng& rng,
+                                     std::span<const int> eos_ids) {
+  std::vector<int32_t> out;
+  if (max_new_tokens <= 0) return out;
+  model.reset();
+  Logits logits = model.forward(prompt, 1);
+  while (true) {
+    int32_t tok = sample_index(probs_from_logits(logits.last(), temperature), rng);
+    out.push_back(tok);
+    if (static_cast<int>(out.size()) >= max_new_tokens ||
+        std::find(eos_ids.begin(), eos_ids.end(), tok) != eos_ids.end())
+      break;
+    logits = model.forward(std::span<const int32_t>(&tok, 1));
+  }
+  return out;
+}
+
 }  // namespace specdec

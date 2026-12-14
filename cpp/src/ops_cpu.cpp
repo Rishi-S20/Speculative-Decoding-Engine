@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -19,51 +20,53 @@ namespace specdec::ops {
 
 namespace {
 
-// Dot product with 16 independent accumulators. Without -ffast-math the
-// compiler may not reorder a single running sum, so splitting it by hand is
-// what lets it use SIMD registers (and hides the add latency).
-inline float dot(const float* a, const float* b, int n) {
-  float acc[16] = {};
-  int i = 0;
-  for (; i + 16 <= n; i += 16)
-    for (int k = 0; k < 16; ++k) acc[k] += a[i + k] * b[i + k];
+// 8-wide float vectors via the GCC/Clang vector extension. The compiler maps
+// them to AVX on x86 and to pairs of NEON registers on Apple Silicon, so we
+// get SIMD without writing platform-specific intrinsics.
+typedef float v8f __attribute__((vector_size(32)));
+
+inline v8f load8(const float* p) {
+  v8f v;
+  std::memcpy(&v, p, sizeof(v));  // unaligned-safe; compiles to one load
+  return v;
+}
+
+inline float hsum(v8f v) {
   float s = 0.f;
-  for (int k = 0; k < 16; ++k) s += acc[k];
+  for (int k = 0; k < 8; ++k) s += v[k];
+  return s;
+}
+
+// Dot product with two vector accumulators (hides the add latency).
+inline float dot(const float* a, const float* b, int n) {
+  v8f acc0 = {}, acc1 = {};
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    acc0 += load8(a + i) * load8(b + i);
+    acc1 += load8(a + i + 8) * load8(b + i + 8);
+  }
+  for (; i + 8 <= n; i += 8) acc0 += load8(a + i) * load8(b + i);
+  float s = hsum(acc0 + acc1);
   for (; i < n; ++i) s += a[i] * b[i];
   return s;
 }
 
-// Four dot products against the same w row: loads w once for four x rows.
-inline void dot4(const float* x0, const float* x1, const float* x2, const float* x3,
-                 const float* w, int n, float out[4]) {
-  float a0[8] = {}, a1[8] = {}, a2[8] = {}, a3[8] = {};
+// R dot products of R x rows against the same w row: each chunk of w is
+// loaded once and used R times. This is what makes verifying γ drafts cost
+// about the same memory traffic as decoding one token.
+template <int R>
+inline void dot_rows(const float* x, int64_t x_stride, const float* w, int n, float* out) {
+  v8f acc[R] = {};
   int i = 0;
   for (; i + 8 <= n; i += 8) {
-    for (int k = 0; k < 8; ++k) {
-      float wk = w[i + k];
-      a0[k] += x0[i + k] * wk;
-      a1[k] += x1[i + k] * wk;
-      a2[k] += x2[i + k] * wk;
-      a3[k] += x3[i + k] * wk;
-    }
+    const v8f wv = load8(w + i);
+    for (int r = 0; r < R; ++r) acc[r] += load8(x + r * x_stride + i) * wv;
   }
-  float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-  for (int k = 0; k < 8; ++k) {
-    s0 += a0[k];
-    s1 += a1[k];
-    s2 += a2[k];
-    s3 += a3[k];
+  for (int r = 0; r < R; ++r) {
+    float s = hsum(acc[r]);
+    for (int k = i; k < n; ++k) s += x[r * x_stride + k] * w[k];
+    out[r] = s;
   }
-  for (; i < n; ++i) {
-    s0 += x0[i] * w[i];
-    s1 += x1[i] * w[i];
-    s2 += x2[i] * w[i];
-    s3 += x3[i] * w[i];
-  }
-  out[0] = s0;
-  out[1] = s1;
-  out[2] = s2;
-  out[3] = s3;
 }
 
 }  // namespace
@@ -80,6 +83,7 @@ const char* linear_backend() {
 
 void linear_reference(const float* x, int n, int in, const float* w, const float* bias, int out,
                       float* y) {
+  constexpr int kRows = 4;
   // Parallelise over output features: each thread streams through its own
   // slice of the weight matrix (the big thing) exactly once, applying every
   // row of x to each weight row while it is in cache.
@@ -90,16 +94,17 @@ void linear_reference(const float* x, int n, int in, const float* w, const float
           const float* wj = w + j * static_cast<int64_t>(in);
           const float b = bias ? bias[j] : 0.f;
           int i = 0;
-          for (; i + 4 <= n; i += 4) {
-            float r[4];
-            const float* xi = x + static_cast<int64_t>(i) * in;
-            dot4(xi, xi + in, xi + 2 * in, xi + 3 * in, wj, in, r);
-            for (int k = 0; k < 4; ++k) y[static_cast<int64_t>(i + k) * out + j] = r[k] + b;
+          float r[kRows];
+          for (; i + kRows <= n; i += kRows) {
+            dot_rows<kRows>(x + static_cast<int64_t>(i) * in, in, wj, in, r);
+            for (int k = 0; k < kRows; ++k) y[static_cast<int64_t>(i + k) * out + j] = r[k] + b;
           }
           for (; i < n; ++i) y[static_cast<int64_t>(i) * out + j] = dot(x + static_cast<int64_t>(i) * in, wj, in) + b;
         }
       },
-      /*min_chunk=*/16);
+      // Give each thread at least ~64K multiply-adds, so small matrices
+      // (tiny test models) don't pay thread wake-up costs for no gain.
+      /*min_chunk=*/std::max<int64_t>(16, 65536 / (static_cast<int64_t>(in) * n + 1)));
 }
 
 void linear(const float* x, int n, int in, const float* w, const float* bias, int out, float* y) {
@@ -186,7 +191,9 @@ void attention(const float* q, const float* k_cache, const float* v_cache, int n
   const int64_t q_stride = static_cast<int64_t>(num_heads) * head_dim;
   const int64_t kv_stride = static_cast<int64_t>(num_kv_heads) * head_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  // One task per (token, head) pair.
+  // One task per (token, head) pair; batch them so each chunk has real work.
+  const int64_t work_per_task = static_cast<int64_t>(past + n) * head_dim * 2;
+  const int64_t min_chunk = std::max<int64_t>(1, 65536 / work_per_task);
   ThreadPool::global().parallel_for(static_cast<int64_t>(n) * num_heads, [&](int64_t t0, int64_t t1) {
     std::vector<float> scores(past + n);
     for (int64_t t = t0; t < t1; ++t) {
@@ -206,7 +213,7 @@ void attention(const float* q, const float* k_cache, const float* v_cache, int n
         for (int d = 0; d < head_dim; ++d) o[d] += p * vs[d];
       }
     }
-  });
+  }, min_chunk);
 }
 
 void add_inplace(float* x, const float* y, int64_t n) {
