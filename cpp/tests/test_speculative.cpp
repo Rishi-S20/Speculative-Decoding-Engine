@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <iostream>
 #include <map>
 
 #include "specdec/cached_sequence.h"
@@ -210,8 +211,8 @@ TEST(Speculative, StopsAtEos) {
 TEST(Speculative, SamplingMatchesTargetDistribution) {
   const int V = 6;
   const double T = 1.0;
-  auto target = tiny_model(20, V, 0.6f);
-  auto draft_model = tiny_model(21, V, 0.6f);
+  auto target = tiny_model(20, V, 0.2f);
+  auto draft_model = tiny_model(21, V, 0.2f);
   std::vector<int32_t> prompt = {1, 4, 2};
 
   std::vector<double> exact(V * V);
@@ -244,6 +245,7 @@ TEST(Speculative, SamplingMatchesTargetDistribution) {
     expect_fits(counts, exact);
     // Not a trivial test: the draft must disagree with the target sometimes.
     double alpha = double(total.accepted) / total.drafted;
+    std::cout << "  gamma " << gamma << ": alpha " << alpha << "\n";
     EXPECT_GT(alpha, 0.05);
     EXPECT_LT(alpha, 0.95);
   }

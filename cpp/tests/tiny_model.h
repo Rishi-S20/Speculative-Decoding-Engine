@@ -2,6 +2,7 @@
 // forward pass but no downloads.
 #pragma once
 
+#include <cmath>
 #include <memory>
 #include <random>
 #include <string>
@@ -35,8 +36,15 @@ inline CpuModel::WeightFn tiny_weights(uint32_t seed, float scale = 0.3f) {
     for (auto s : shape) n *= s;
     std::vector<float> v(n);
     bool is_norm = name.find("norm") != std::string::npos;
-    std::normal_distribution<float> d(is_norm ? 1.f : 0.f, is_norm ? 0.1f : scale);
-    for (auto& x : v) x = d(*rng);
+    const float mean = is_norm ? 1.f : 0.f, stddev = is_norm ? 0.1f : scale;
+    // Box-Muller on raw mt19937 output: unlike std::normal_distribution
+    // (which differs between libstdc++ and libc++), this gives the same
+    // weights on Linux and macOS, so test outcomes don't depend on the OS.
+    auto uniform = [&] { return ((*rng)() + 0.5) / 4294967296.0; };  // (0, 1)
+    for (auto& x : v) {
+      const double r = std::sqrt(-2.0 * std::log(uniform())), t = 6.283185307179586 * uniform();
+      x = mean + stddev * static_cast<float>(r * std::cos(t));
+    }
     return v;
   };
 }
