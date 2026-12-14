@@ -10,7 +10,8 @@ the reference it is checked against.
 | 2. CUDA backend (cuBLAS + own kernels, f32 or bf16 weights) | ✍️ written and compiles (CI checks the build), **not yet run on a GPU**; see [Running on a GPU](#running-on-a-rented-gpu) |
 | 3. Speculative loop (greedy + rejection sampling) | ✅ same output and same per-round acceptance as the Python loop |
 | 4. KV cache rollback | ✅ paged KV cache on CPU (blocks freed on rollback), fuzz-tested at every block boundary; CUDA keeps a contiguous cache with the same rollback |
-| 5–7. N-gram drafter, adaptive γ, advanced | ⏳ |
+| 5. N-gram drafter + benchmarks by task | ✅ see [Step 5 results](#step-5-results-which-drafter-wins-where) |
+| 6–7. Adaptive γ, advanced | ⏳ |
 
 ## Build and test (Mac or Linux)
 
@@ -85,6 +86,44 @@ decoding with the 1.5B target in this engine (`specdec_speculative --baseline`):
 The draft takes about half the time. On a CPU the 0.5B costs about a third
 of the 1.5B per token, far above the plan's 10–20% rule of thumb. A 7B
 target on a GPU is where the speedup should grow.
+
+### Step 5 results: which drafter wins where
+
+`specdec_bench` runs greedy decoding with every drafter and γ on 4 prompts
+per task: HumanEval (code), GSM8K (math), MT-Bench writing/reasoning (chat),
+hand-written JSON tool-call prompts (json), and "rewrite this code" prompts
+(edit). It used 128 new tokens with the 0.5B → 1.5B pair on the 4-core x86
+CPU. All 140 speculative runs gave output identical to plain greedy decoding.
+Raw numbers are in `bench/results_cpu.json`, and the full table in
+`bench/results_cpu.md`.
+
+Speedup over plain decoding (α in brackets):
+
+| Task | Draft model γ=2 | Draft model γ=4 | Draft model γ=8 | N-gram γ=4 | N-gram + model γ=4 |
+|---|---|---|---|---|---|
+| Code | 1.27× (0.96) | 1.46× (0.95) | 1.48× (0.90) | 1.89× (0.55) | **1.92×** (0.65) |
+| Edit | 1.37× (0.95) | 1.54× (0.92) | 1.54× (0.85) | 1.69× (0.45) | **1.71×** (0.61) |
+| JSON | 1.24× (0.95) | 1.37× (0.90) | 1.33× (0.83) | 1.30× (0.32) | **1.42×** (0.50) |
+| Math | 1.28× (0.85) | **1.38×** (0.76) | 1.25× (0.65) | 1.16× (0.19) | 1.29× (0.44) |
+| Chat | **1.11×** (0.68) | 1.05× (0.51) | 0.76× (0.35) | 0.96× (0.06) | 1.04× (0.39) |
+
+What this says about the plan's questions:
+
+- **Task type matters most.** Code, edits and JSON accept 90–95% of model
+  drafts, while open chat accepts 50–68% and barely breaks even. Large γ
+  only pays off when α is high (code, edit). On chat, γ = 8 is slower than
+  no speculation.
+- **N-gram lookup beats the draft model when the answer copies the prompt**
+  (code: HumanEval answers repeat the signature and docstring; edit). It
+  accepts fewer tokens, but its drafts are free, while on a CPU the 0.5B
+  draft costs about a third of the target. It loses on math and chat, where
+  there's little to copy, but it costs nearly nothing there (0.96×).
+- **Combining helps.** Using the n-gram draft when it matches and the model
+  otherwise is the best or near-best choice on 4 of 5 tasks. On a GPU, where
+  the draft model is relatively cheaper, the balance should shift toward the
+  model drafter, so rerun this there.
+- **No fixed γ is best everywhere** (2 for chat, 4 for math, 4–8 for code).
+  That's the motivation for step 6, adaptive γ.
 
 ### Generating text
 
