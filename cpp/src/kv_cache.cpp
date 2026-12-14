@@ -1,6 +1,7 @@
 #include "specdec/kv_cache.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -51,6 +52,14 @@ void PagedKvCache::truncate(int len) {
   // Keep the block holding position len-1; free every block after it.
   const int blocks_needed = (len + block_size_ - 1) / block_size_;
   while (static_cast<int>(table_.size()) > blocks_needed) {
+    if (poison_) {
+      const size_t rows = static_cast<size_t>(block_size_) * kv_dim_;
+      const size_t at = static_cast<size_t>(table_.back()) * rows;
+      for (int l = 0; l < num_layers_; ++l) {
+        std::fill_n(k_pool_[l].begin() + at, rows, std::numeric_limits<float>::quiet_NaN());
+        std::fill_n(v_pool_[l].begin() + at, rows, std::numeric_limits<float>::quiet_NaN());
+      }
+    }
     free_.push_back(table_.back());
     table_.pop_back();
   }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <random>
 
 #include "specdec/cpu_model.h"
 #include "specdec/cuda_model.h"
@@ -80,6 +81,30 @@ TEST_F(Cuda, BatchedEqualsOneAtATimeAndTruncate) {
   gpu->truncate_cache(8);
   Logits again = gpu->forward(std::span(kSeq).subspan(8));
   for (int i = 0; i < 4; ++i) EXPECT_LT(max_diff(all.row(8 + i), again.row(i)), 1e-4);
+}
+
+// Random feed / rollback walk: GPU logits must equal a fresh CPU model on
+// the current sequence after every feed (step 4 rollback on the GPU).
+TEST_F(Cuda, RollbackRandomWalkMatchesCpu) {
+  auto gpu = tiny_cuda(4, WeightType::F32);
+  auto cpu = specdec::testing::tiny_model(4);
+  std::mt19937 rng(42);
+  std::vector<int32_t> seq;
+  for (int step = 0; step < 60; ++step) {
+    if (!seq.empty() && rng() % 2 == 0) {
+      const int keep = static_cast<int>(rng() % (seq.size() + 1));
+      gpu->truncate_cache(keep);
+      seq.resize(keep);
+    }
+    const int k = 1 + static_cast<int>(rng() % 6);
+    std::vector<int32_t> add(k);
+    for (auto& t : add) t = static_cast<int32_t>(rng() % 61);
+    Logits got = gpu->forward(add);
+    seq.insert(seq.end(), add.begin(), add.end());
+    cpu->reset();
+    Logits want = cpu->forward(seq, k);
+    ASSERT_LT(max_diff(got.data, want.data), 1e-4) << "step " << step;
+  }
 }
 
 TEST_F(Cuda, LongSequenceChunkedAttention) {

@@ -46,6 +46,7 @@ class CpuModel : public Model {
 
   size_t weight_bytes() const;
   const PagedKvCache& kv_cache() const { return kv_; }
+  PagedKvCache& kv_cache() { return kv_; }
 
  private:
   struct Layer {

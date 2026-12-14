@@ -126,3 +126,22 @@ TEST(Ops, AttentionMatchesNaiveCausalGqa) {
       }
     }
 }
+
+TEST(Ops, PagedAttentionMatchesContiguous) {
+  const int past = 9, n = 3, heads = 4, kv_heads = 2, d = 8, total = past + n, kvd = kv_heads * d;
+  auto q = randn(n * heads * d, 11), k = randn(total * kvd, 12), v = randn(total * kvd, 13);
+  // Scatter rows into a paged cache with block size 5 after some churn, so
+  // the physical blocks are out of order.
+  PagedKvCache cache(1, kvd, 5);
+  cache.resize(30);
+  cache.truncate(2);
+  cache.resize(total);
+  for (int p = 0; p < total; ++p) {
+    std::copy(&k[p * kvd], &k[p * kvd] + kvd, cache.k_row(0, p));
+    std::copy(&v[p * kvd], &v[p * kvd] + kvd, cache.v_row(0, p));
+  }
+  std::vector<float> a(n * heads * d), b(n * heads * d);
+  ops::attention(q.data(), k.data(), v.data(), n, past, heads, kv_heads, d, a.data());
+  ops::attention(q.data(), cache.view(0), n, past, heads, kv_heads, d, b.data());
+  EXPECT_EQ(a, b);
+}

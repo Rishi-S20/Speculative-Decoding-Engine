@@ -66,6 +66,30 @@ TEST(Rollback, RandomFeedAndTruncateMatchesFreshModel) {
   for (uint32_t seed : {1u, 2u, 3u}) random_walk(*m, *fresh, seed, 60);
 }
 
+// Block sizes 1 and 3 put block boundaries everywhere, so rollbacks and
+// multi-token feeds constantly start, end and straddle blocks.
+TEST(Rollback, RandomWalkAcrossBlockSizes) {
+  for (int bs : {1, 2, 3, 7, 16, 64}) {
+    auto m = tiny_model(5, 61, 0.3f, bs), fresh = tiny_model(5);
+    m->kv_cache().set_poison_freed_blocks(true);
+    SCOPED_TRACE("block size " + std::to_string(bs));
+    random_walk(*m, *fresh, 100 + bs, 80);
+  }
+}
+
+TEST(Rollback, TruncateReturnsBlocksToThePool) {
+  auto m = tiny_model(5, 61, 0.3f, /*kv_block_size=*/4);
+  std::vector<int32_t> seq(30, 3);
+  m->forward(seq);
+  EXPECT_EQ(m->kv_cache().blocks_in_use(), 8);  // ceil(30 / 4)
+  const int pool = m->kv_cache().blocks_allocated();
+  m->truncate_cache(9);
+  EXPECT_EQ(m->kv_cache().blocks_in_use(), 3);
+  EXPECT_EQ(m->kv_cache().blocks_free(), pool - 3);
+  m->forward(std::span(seq).subspan(0, 21));  // back to 30 tokens
+  EXPECT_EQ(m->kv_cache().blocks_allocated(), pool);  // reused, did not grow
+}
+
 TEST(Rollback, TruncateEdgeCases) {
   auto m = tiny_model(5);
   std::vector<int32_t> seq = {1, 2, 3, 4, 5};

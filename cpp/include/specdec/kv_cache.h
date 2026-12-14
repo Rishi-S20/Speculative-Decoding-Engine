@@ -57,12 +57,18 @@ class PagedKvCache {
   int blocks_allocated() const { return pool_blocks_; }
   const std::vector<int32_t>& block_table() const { return table_; }
 
+  // Testing aid: fill freed blocks with NaN, so a rollback that frees a
+  // block still in use (an off-by-one) poisons the logits instead of
+  // silently working because the block came straight back.
+  void set_poison_freed_blocks(bool on) { poison_ = on; }
+
  private:
   int32_t take_block();
 
   int num_layers_, kv_dim_, block_size_;
   int length_ = 0;
   int pool_blocks_ = 0;
+  bool poison_ = false;
   std::vector<std::vector<float>> k_pool_, v_pool_;  // [layer][pool_blocks * block_size * kv_dim]
   std::vector<int32_t> table_;                       // logical block -> physical block
   std::vector<int32_t> free_;                        // physical blocks not in use (LIFO)
