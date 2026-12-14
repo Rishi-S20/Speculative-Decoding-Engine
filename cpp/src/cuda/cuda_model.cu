@@ -1,0 +1,525 @@
+// CUDA backend for the Qwen2 forward pass. Mirrors src/cpu_model.cpp step by
+// step; read that file first. Matrix multiplies go to cuBLAS, everything
+// else is a small kernel below.
+//
+// Layout conventions (all row-major, like the CPU code):
+//   x        [n, H]          residual stream, float32
+//   weights  [out, in]       nn.Linear layout, float32 or bfloat16
+//   k/v cache [capacity, KV] per layer, float32, keys stored after RoPE
+#include "specdec/cuda_model.h"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "specdec/safetensors.h"
+
+namespace specdec {
+
+namespace {
+
+// ------------------------------------------------------------------ errors
+
+void check(cudaError_t e, const char* what) {
+  if (e != cudaSuccess)
+    throw std::runtime_error(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
+}
+void check(cublasStatus_t s, const char* what) {
+  if (s != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error(std::string("cuBLAS error in ") + what + ": status " + std::to_string(int(s)));
+}
+#define CK(call) check((call), #call)
+// After a kernel launch: catches bad launch configurations immediately.
+#define CK_LAUNCH() check(cudaGetLastError(), "kernel launch")
+
+// ------------------------------------------------------------------ device memory
+
+// Owns one cudaMalloc'd block. Movable, not copyable (RAII).
+class DeviceBuffer {
+ public:
+  DeviceBuffer() = default;
+  explicit DeviceBuffer(size_t bytes) { resize(bytes); }
+  ~DeviceBuffer() { release(); }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  DeviceBuffer(DeviceBuffer&& o) noexcept : p_(o.p_), bytes_(o.bytes_) { o.p_ = nullptr; o.bytes_ = 0; }
+  DeviceBuffer& operator=(DeviceBuffer&& o) noexcept {
+    if (this != &o) {
+      release();
+      p_ = o.p_;
+      bytes_ = o.bytes_;
+      o.p_ = nullptr;
+      o.bytes_ = 0;
+    }
+    return *this;
+  }
+
+  // Grow to at least `bytes`, discarding the contents.
+  void resize(size_t bytes) {
+    if (bytes <= bytes_) return;
+    release();
+    CK(cudaMalloc(&p_, bytes));
+    bytes_ = bytes;
+  }
+  // Grow to at least `bytes`, keeping the first `keep` bytes.
+  void grow_keep(size_t bytes, size_t keep) {
+    if (bytes <= bytes_) return;
+    void* q = nullptr;
+    CK(cudaMalloc(&q, bytes));
+    if (keep) CK(cudaMemcpy(q, p_, std::min(keep, bytes_), cudaMemcpyDeviceToDevice));
+    release();
+    p_ = q;
+    bytes_ = bytes;
+  }
+
+  template <typename T> T* as() { return static_cast<T*>(p_); }
+  template <typename T> const T* as() const { return static_cast<const T*>(p_); }
+  size_t bytes() const { return bytes_; }
+
+ private:
+  void release() {
+    if (p_) cudaFree(p_);
+    p_ = nullptr;
+    bytes_ = 0;
+  }
+  void* p_ = nullptr;
+  size_t bytes_ = 0;
+};
+
+// Upload a float vector, converting to bf16 if asked.
+DeviceBuffer upload(const std::vector<float>& host, WeightType t) {
+  if (t == WeightType::F32) {
+    DeviceBuffer d(host.size() * sizeof(float));
+    CK(cudaMemcpy(d.as<void>(), host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
+    return d;
+  }
+  std::vector<__nv_bfloat16> tmp(host.size());
+  for (size_t i = 0; i < host.size(); ++i) tmp[i] = __float2bfloat16(host[i]);  // round-to-nearest-even
+  DeviceBuffer d(tmp.size() * sizeof(__nv_bfloat16));
+  CK(cudaMemcpy(d.as<void>(), tmp.data(), tmp.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  return d;
+}
+
+DeviceBuffer upload_f32(const std::vector<float>& host) { return upload(host, WeightType::F32); }
+
+// ------------------------------------------------------------------ kernels
+
+__device__ inline float to_float(float v) { return v; }
+__device__ inline float to_float(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+// Sum across one warp, then across the block. `shared` needs 32 floats.
+__device__ float block_sum(float v, float* shared) {
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  __syncthreads();  // `shared` may still be in use by a previous reduction
+  if (lane == 0) shared[warp] = v;
+  __syncthreads();
+  const int warps = (blockDim.x + 31) / 32;
+  v = (threadIdx.x < warps) ? shared[threadIdx.x] : 0.f;
+  if (warp == 0)
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+  if (threadIdx.x == 0) shared[0] = v;
+  __syncthreads();
+  return shared[0];
+}
+
+__device__ float block_max(float v, float* shared) {
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  __syncthreads();
+  if (lane == 0) shared[warp] = v;
+  __syncthreads();
+  const int warps = (blockDim.x + 31) / 32;
+  v = (threadIdx.x < warps) ? shared[threadIdx.x] : -INFINITY;
+  if (warp == 0)
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+  if (threadIdx.x == 0) shared[0] = v;
+  __syncthreads();
+  return shared[0];
+}
+
+// x[i, :] = table[tokens[i], :]
+template <typename T>
+__global__ void embed_kernel(const T* table, const int* tokens, int H, float* x) {
+  const int i = blockIdx.x;
+  const T* row = table + static_cast<size_t>(tokens[i]) * H;
+  for (int k = threadIdx.x; k < H; k += blockDim.x) x[static_cast<size_t>(i) * H + k] = to_float(row[k]);
+}
+
+// One block per row: y = x / sqrt(mean(x²) + eps) * w
+__global__ void rmsnorm_kernel(const float* x, const float* w, int d, float eps, float* y) {
+  __shared__ float shared[32];
+  const float* xi = x + static_cast<size_t>(blockIdx.x) * d;
+  float* yi = y + static_cast<size_t>(blockIdx.x) * d;
+  float ss = 0.f;
+  for (int k = threadIdx.x; k < d; k += blockDim.x) ss += xi[k] * xi[k];
+  ss = block_sum(ss, shared);
+  const float inv = 1.0f / sqrtf(ss / d + eps);
+  for (int k = threadIdx.x; k < d; k += blockDim.x) yi[k] = w[k] * (xi[k] * inv);
+}
+
+// y[i, j] += b[j]
+__global__ void add_bias_kernel(float* y, const float* b, int n, int out) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < static_cast<size_t>(n) * out) y[idx] += b[idx % out];
+}
+
+__global__ void add_kernel(float* x, const float* y, size_t n) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) x[idx] += y[idx];
+}
+
+__global__ void to_bf16_kernel(const float* x, __nv_bfloat16* y, size_t n) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) y[idx] = __float2bfloat16(x[idx]);
+}
+
+// Split the fused projection qkv [n, Q + 2KV] into q [n, Q] and the cache
+// rows k_cache/v_cache [past + i, KV], applying RoPE ("rotate half" layout)
+// to q and k. One block per token.
+__global__ void qkv_rope_kernel(const float* qkv, int num_heads, int num_kv_heads, int head_dim,
+                                int past, float theta, float* q, float* k_cache, float* v_cache) {
+  const int i = blockIdx.x;
+  const int Q = num_heads * head_dim, KV = num_kv_heads * head_dim, half = head_dim / 2;
+  const float* row = qkv + static_cast<size_t>(i) * (Q + 2 * KV);
+  const int pos = past + i;
+  float* qi = q + static_cast<size_t>(i) * Q;
+  float* ki = k_cache + static_cast<size_t>(pos) * KV;
+  float* vi = v_cache + static_cast<size_t>(pos) * KV;
+
+  // Rotate (head, j) pairs of q and k.
+  const int pairs = (num_heads + num_kv_heads) * half;
+  for (int t = threadIdx.x; t < pairs; t += blockDim.x) {
+    const int head = t / half, j = t % half;
+    // Same float32 formula as the CPU code and Hugging Face.
+    const float inv_freq = 1.0f / powf(theta, static_cast<float>(2 * j) / static_cast<float>(head_dim));
+    const float angle = static_cast<float>(pos) * inv_freq;
+    const float c = cosf(angle), s = sinf(angle);
+    const float* src;
+    float* dst;
+    if (head < num_heads) {
+      src = row + head * head_dim;
+      dst = qi + head * head_dim;
+    } else {
+      src = row + Q + (head - num_heads) * head_dim;
+      dst = ki + (head - num_heads) * head_dim;
+    }
+    const float a = src[j], b = src[j + half];
+    dst[j] = a * c - b * s;
+    dst[j + half] = b * c + a * s;
+  }
+  for (int t = threadIdx.x; t < KV; t += blockDim.x) vi[t] = row[Q + KV + t];
+}
+
+// Causal grouped-query attention, one block per (token, head).
+// scores: scratch [n_tokens * num_heads, stride] floats.
+// Token i (relative to `first`) is at absolute position past + first + i and
+// attends to positions 0..that position.
+__global__ void attention_kernel(const float* q, const float* k_cache, const float* v_cache,
+                                 int first, int past, int num_heads, int num_kv_heads, int head_dim,
+                                 float* scores, int stride, float* out) {
+  extern __shared__ float qs[];  // head_dim floats
+  __shared__ float red[32];
+  const int i = first + blockIdx.x, h = blockIdx.y;
+  const int kvh = h / (num_heads / num_kv_heads);
+  const int Q = num_heads * head_dim, KV = num_kv_heads * head_dim;
+  const int len = past + i + 1;
+  const float scale = rsqrtf(static_cast<float>(head_dim));
+
+  const float* qi = q + static_cast<size_t>(i) * Q + h * head_dim;
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) qs[d] = qi[d];
+  __syncthreads();
+
+  float* sc = scores + (static_cast<size_t>(blockIdx.x) * num_heads + h) * stride;
+  float local_max = -INFINITY;
+  for (int s = threadIdx.x; s < len; s += blockDim.x) {
+    const float* ks = k_cache + static_cast<size_t>(s) * KV + kvh * head_dim;
+    float dot = 0.f;
+    for (int d = 0; d < head_dim; ++d) dot += qs[d] * ks[d];
+    dot *= scale;
+    sc[s] = dot;
+    local_max = fmaxf(local_max, dot);
+  }
+  const float m = block_max(local_max, red);
+  float local_sum = 0.f;
+  for (int s = threadIdx.x; s < len; s += blockDim.x) {
+    const float e = expf(sc[s] - m);
+    sc[s] = e;
+    local_sum += e;
+  }
+  const float inv = 1.0f / block_sum(local_sum, red);  // block_sum syncs, so sc[] is complete
+
+  float* o = out + static_cast<size_t>(i) * Q + h * head_dim;
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float acc = 0.f;
+    for (int s = 0; s < len; ++s) acc += sc[s] * v_cache[static_cast<size_t>(s) * KV + kvh * head_dim + d];
+    o[d] = acc * inv;
+  }
+}
+
+// act[i, j] = silu(gu[i, j]) * gu[i, I + j]   (gu is [n, 2I]: gate then up)
+__global__ void silu_mul_kernel(const float* gu, int n, int I, float* act) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= static_cast<size_t>(n) * I) return;
+  const size_t i = idx / I, j = idx % I;
+  const float g = gu[i * 2 * I + j], u = gu[i * 2 * I + I + j];
+  act[idx] = g / (1.0f + expf(-g)) * u;
+}
+
+inline unsigned blocks_for(size_t n, unsigned threads) { return static_cast<unsigned>((n + threads - 1) / threads); }
+
+}  // namespace
+
+// ------------------------------------------------------------------ model
+
+struct CudaModel::Impl {
+  struct Layer {
+    DeviceBuffer attn_norm, wqkv, bqkv, wo, mlp_norm, wgate_up, wdown, k_cache, v_cache;
+  };
+
+  ModelConfig cfg;
+  WeightType wtype;
+  int device = 0;
+  cublasHandle_t cublas = nullptr;
+  DeviceBuffer embed, norm, lm_head;  // lm_head empty when tied
+  std::vector<Layer> layers;
+  bool has_bias = false;
+  int cache_len = 0, capacity = 0;
+  size_t weight_bytes = 0;
+
+  // Activation scratch, grown on demand.
+  DeviceBuffer tokens, x, h, qkv, q, att, proj, gate_up, act, logits, scores, act_bf16;
+
+  ~Impl() {
+    if (cublas) cublasDestroy(cublas);
+  }
+
+  // y[n, out] = x[n, in] · W[out, in]ᵀ, row-major. cuBLAS is column-major,
+  // and a row-major matrix is its transpose in column-major, so this is
+  // yᵀ[out, n] = W[out, in] · xᵀ[in, n] with W read transposed.
+  void linear(const float* xin, int n, int in, const DeviceBuffer& w, int out, float* y) {
+    const float alpha = 1.f, beta = 0.f;
+    if (wtype == WeightType::F32) {
+      CK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &alpha, w.as<void>(), CUDA_R_32F, in,
+                      xin, CUDA_R_32F, in, &beta, y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F,
+                      CUBLAS_GEMM_DEFAULT));
+    } else {
+      // bf16 weights: round the activations to bf16 too (cuBLAS wants both
+      // inputs in one type); products are accumulated in float32.
+      const size_t cnt = static_cast<size_t>(n) * in;
+      act_bf16.resize(cnt * sizeof(__nv_bfloat16));
+      to_bf16_kernel<<<blocks_for(cnt, 256), 256>>>(xin, act_bf16.as<__nv_bfloat16>(), cnt);
+      CK_LAUNCH();
+      CK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &alpha, w.as<void>(), CUDA_R_16BF, in,
+                      act_bf16.as<void>(), CUDA_R_16BF, in, &beta, y, CUDA_R_32F, out,
+                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
+  }
+
+  void ensure_capacity(int len) {
+    if (len <= capacity) return;
+    if (len > cfg.max_position_embeddings)
+      throw std::runtime_error("CudaModel: sequence exceeds max_position_embeddings");
+    int cap = std::min(std::max({len, 2 * capacity, 256}), cfg.max_position_embeddings);
+    const size_t row = static_cast<size_t>(cfg.kv_dim()) * sizeof(float);
+    for (auto& L : layers) {
+      L.k_cache.grow_keep(cap * row, static_cast<size_t>(cache_len) * row);
+      L.v_cache.grow_keep(cap * row, static_cast<size_t>(cache_len) * row);
+    }
+    capacity = cap;
+  }
+};
+
+bool CudaModel::device_available() {
+  int n = 0;
+  return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
+}
+
+CudaModel::CudaModel(ModelConfig config, const CpuModel::WeightFn& w, WeightType wtype, int device)
+    : impl_(std::make_unique<Impl>()) {
+  Impl& m = *impl_;
+  config.validate();
+  m.cfg = std::move(config);
+  m.wtype = wtype;
+  m.device = device;
+  CK(cudaSetDevice(device));
+  CK(cublasCreate(&m.cublas));
+  // Plain float32 maths for F32 weights (no TF32 tensor-core shortcuts), so
+  // results stay comparable with the CPU reference.
+  CK(cublasSetMathMode(m.cublas, CUBLAS_DEFAULT_MATH));
+
+  const auto& c = m.cfg;
+  const int64_t H = c.hidden_size, I = c.intermediate_size, V = c.vocab_size, Q = c.q_dim(), KV = c.kv_dim();
+  auto big = [&](const std::vector<float>& v) {
+    DeviceBuffer d = upload(v, wtype);
+    m.weight_bytes += d.bytes();
+    return d;
+  };
+  auto small = [&](const std::vector<float>& v) {
+    DeviceBuffer d = upload_f32(v);
+    m.weight_bytes += d.bytes();
+    return d;
+  };
+  auto cat = [](std::initializer_list<std::vector<float>> parts) {
+    std::vector<float> out;
+    for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+    return out;
+  };
+
+  m.embed = big(w("model.embed_tokens.weight", {V, H}));
+  m.norm = small(w("model.norm.weight", {H}));
+  if (!c.tie_word_embeddings) m.lm_head = big(w("lm_head.weight", {V, H}));
+  m.has_bias = c.attention_bias;
+  m.layers.resize(c.num_layers);
+  for (int l = 0; l < c.num_layers; ++l) {
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    auto& L = m.layers[l];
+    L.attn_norm = small(w(p + "input_layernorm.weight", {H}));
+    L.wqkv = big(cat({w(p + "self_attn.q_proj.weight", {Q, H}), w(p + "self_attn.k_proj.weight", {KV, H}),
+                      w(p + "self_attn.v_proj.weight", {KV, H})}));
+    if (m.has_bias)
+      L.bqkv = small(cat({w(p + "self_attn.q_proj.bias", {Q}), w(p + "self_attn.k_proj.bias", {KV}),
+                          w(p + "self_attn.v_proj.bias", {KV})}));
+    L.wo = big(w(p + "self_attn.o_proj.weight", {H, Q}));
+    L.mlp_norm = small(w(p + "post_attention_layernorm.weight", {H}));
+    L.wgate_up = big(cat({w(p + "mlp.gate_proj.weight", {I, H}), w(p + "mlp.up_proj.weight", {I, H})}));
+    L.wdown = big(w(p + "mlp.down_proj.weight", {H, I}));
+  }
+}
+
+CudaModel::~CudaModel() = default;
+
+std::unique_ptr<CudaModel> CudaModel::load(const std::string& dir, WeightType wtype, int device) {
+  ModelConfig cfg = ModelConfig::from_dir(dir);
+  SafeTensorsDir st(dir);
+  if (!st.contains("lm_head.weight")) cfg.tie_word_embeddings = true;
+  return std::make_unique<CudaModel>(
+      cfg, [&](const std::string& name, const std::vector<int64_t>& shape) { return st.to_float(name, shape); },
+      wtype, device);
+}
+
+const ModelConfig& CudaModel::config() const { return impl_->cfg; }
+int CudaModel::cache_len() const { return impl_->cache_len; }
+size_t CudaModel::weight_bytes() const { return impl_->weight_bytes; }
+
+void CudaModel::truncate_cache(int len) {
+  if (len < 0 || len > impl_->cache_len)
+    throw std::runtime_error("CudaModel::truncate_cache: " + std::to_string(len) + " out of range");
+  impl_->cache_len = len;
+}
+
+Logits CudaModel::forward(std::span<const int32_t> tokens, int num_logits) {
+  return forward_with_hidden_states(tokens, num_logits, nullptr);
+}
+
+Logits CudaModel::forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
+                                             std::vector<std::vector<float>>* hidden_states) {
+  Impl& m = *impl_;
+  const auto& c = m.cfg;
+  const int n = static_cast<int>(tokens.size());
+  if (n == 0) throw std::runtime_error("CudaModel::forward: no tokens");
+  if (num_logits < 0 || num_logits > n) num_logits = n;
+  for (int32_t t : tokens)
+    if (t < 0 || t >= c.vocab_size) throw std::runtime_error("CudaModel::forward: token id out of range");
+  CK(cudaSetDevice(m.device));
+
+  const int H = c.hidden_size, I = c.intermediate_size, V = c.vocab_size;
+  const int Q = c.q_dim(), KV = c.kv_dim(), QKV = Q + 2 * KV;
+  const int past = m.cache_len;
+  m.ensure_capacity(past + n);
+
+  const size_t f = sizeof(float);
+  m.tokens.resize(n * sizeof(int));
+  m.x.resize(static_cast<size_t>(n) * H * f);
+  m.h.resize(static_cast<size_t>(n) * H * f);
+  m.qkv.resize(static_cast<size_t>(n) * QKV * f);
+  m.q.resize(static_cast<size_t>(n) * Q * f);
+  m.att.resize(static_cast<size_t>(n) * Q * f);
+  m.proj.resize(static_cast<size_t>(n) * H * f);
+  m.gate_up.resize(static_cast<size_t>(n) * 2 * I * f);
+  m.act.resize(static_cast<size_t>(n) * I * f);
+
+  // Attention scores scratch: process tokens in chunks so it stays <= 64M floats.
+  const int total = past + n;
+  const size_t per_token = static_cast<size_t>(c.num_heads) * total;
+  const int att_chunk = static_cast<int>(std::max<size_t>(1, std::min<size_t>(n, (size_t(64) << 20) / per_token)));
+  m.scores.resize(per_token * att_chunk * f);
+
+  CK(cudaMemcpy(m.tokens.as<int>(), tokens.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+  if (m.wtype == WeightType::F32)
+    embed_kernel<float><<<n, 256>>>(m.embed.as<float>(), m.tokens.as<int>(), H, m.x.as<float>());
+  else
+    embed_kernel<__nv_bfloat16><<<n, 256>>>(m.embed.as<__nv_bfloat16>(), m.tokens.as<int>(), H, m.x.as<float>());
+  CK_LAUNCH();
+
+  auto capture = [&]() {
+    if (!hidden_states) return;
+    std::vector<float> host(static_cast<size_t>(n) * H);
+    CK(cudaMemcpy(host.data(), m.x.as<float>(), host.size() * f, cudaMemcpyDeviceToHost));
+    hidden_states->push_back(std::move(host));
+  };
+  if (hidden_states) hidden_states->clear();
+  capture();
+
+  const unsigned T = 256;
+  for (int l = 0; l < c.num_layers; ++l) {
+    auto& L = m.layers[l];
+    // ---- attention block
+    rmsnorm_kernel<<<n, T>>>(m.x.as<float>(), L.attn_norm.as<float>(), H, c.rms_norm_eps, m.h.as<float>());
+    CK_LAUNCH();
+    m.linear(m.h.as<float>(), n, H, L.wqkv, QKV, m.qkv.as<float>());
+    if (m.has_bias) {
+      add_bias_kernel<<<blocks_for(size_t(n) * QKV, T), T>>>(m.qkv.as<float>(), L.bqkv.as<float>(), n, QKV);
+      CK_LAUNCH();
+    }
+    qkv_rope_kernel<<<n, 128>>>(m.qkv.as<float>(), c.num_heads, c.num_kv_heads, c.head_dim, past,
+                                c.rope_theta, m.q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>());
+    CK_LAUNCH();
+    for (int first = 0; first < n; first += att_chunk) {
+      const int cnt = std::min(att_chunk, n - first);
+      dim3 grid(cnt, c.num_heads);
+      attention_kernel<<<grid, 128, c.head_dim * sizeof(float)>>>(
+          m.q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>(), first, past, c.num_heads,
+          c.num_kv_heads, c.head_dim, m.scores.as<float>(), total, m.att.as<float>());
+      CK_LAUNCH();
+    }
+    m.linear(m.att.as<float>(), n, Q, L.wo, H, m.proj.as<float>());
+    add_kernel<<<blocks_for(size_t(n) * H, T), T>>>(m.x.as<float>(), m.proj.as<float>(), size_t(n) * H);
+    CK_LAUNCH();
+
+    // ---- MLP block (SwiGLU)
+    rmsnorm_kernel<<<n, T>>>(m.x.as<float>(), L.mlp_norm.as<float>(), H, c.rms_norm_eps, m.h.as<float>());
+    CK_LAUNCH();
+    m.linear(m.h.as<float>(), n, H, L.wgate_up, 2 * I, m.gate_up.as<float>());
+    silu_mul_kernel<<<blocks_for(size_t(n) * I, T), T>>>(m.gate_up.as<float>(), n, I, m.act.as<float>());
+    CK_LAUNCH();
+    m.linear(m.act.as<float>(), n, I, L.wdown, H, m.proj.as<float>());
+    add_kernel<<<blocks_for(size_t(n) * H, T), T>>>(m.x.as<float>(), m.proj.as<float>(), size_t(n) * H);
+    CK_LAUNCH();
+    capture();
+  }
+  m.cache_len = past + n;
+
+  // Final norm + lm_head for the last num_logits rows only.
+  const int first = n - num_logits;
+  rmsnorm_kernel<<<num_logits, T>>>(m.x.as<float>() + static_cast<size_t>(first) * H, m.norm.as<float>(), H,
+                                    c.rms_norm_eps, m.h.as<float>());
+  CK_LAUNCH();
+  m.logits.resize(static_cast<size_t>(num_logits) * V * f);
+  m.linear(m.h.as<float>(), num_logits, H, m.lm_head.bytes() ? m.lm_head : m.embed, V, m.logits.as<float>());
+
+  Logits out;
+  out.rows = num_logits;
+  out.vocab = V;
+  out.data.resize(static_cast<size_t>(num_logits) * V);
+  // cudaMemcpy waits for all queued kernels, and reports any error they hit.
+  CK(cudaMemcpy(out.data.data(), m.logits.as<float>(), out.data.size() * f, cudaMemcpyDeviceToHost));
+  return out;
+}
+
+}  // namespace specdec

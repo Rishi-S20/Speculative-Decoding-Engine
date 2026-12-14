@@ -26,18 +26,23 @@ inline ModelConfig tiny_config(int vocab = 61) {
   return c;
 }
 
-inline std::unique_ptr<CpuModel> tiny_model(uint32_t seed = 0, int vocab = 61, float scale = 0.3f) {
-  std::mt19937 rng(seed);
-  auto w = [&](const std::string& name, const std::vector<int64_t>& shape) {
+// Random weights, drawn in the order the model constructors ask for them, so
+// a CPU and a CUDA model built with the same seed get identical weights.
+inline CpuModel::WeightFn tiny_weights(uint32_t seed, float scale = 0.3f) {
+  auto rng = std::make_shared<std::mt19937>(seed);
+  return [rng, scale](const std::string& name, const std::vector<int64_t>& shape) {
     int64_t n = 1;
     for (auto s : shape) n *= s;
     std::vector<float> v(n);
     bool is_norm = name.find("norm") != std::string::npos;
     std::normal_distribution<float> d(is_norm ? 1.f : 0.f, is_norm ? 0.1f : scale);
-    for (auto& x : v) x = d(rng);
+    for (auto& x : v) x = d(*rng);
     return v;
   };
-  return std::make_unique<CpuModel>(tiny_config(vocab), w);
+}
+
+inline std::unique_ptr<CpuModel> tiny_model(uint32_t seed = 0, int vocab = 61, float scale = 0.3f) {
+  return std::make_unique<CpuModel>(tiny_config(vocab), tiny_weights(seed, scale));
 }
 
 }  // namespace specdec::testing

@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "specdec/cpu_model.h"
+#include "specdec/load.h"
 #include "specdec/generate.h"
 #include "specdec/ops.h"
 #include "specdec/thread_pool.h"
@@ -22,7 +22,8 @@
 namespace {
 
 void usage() {
-  std::cerr << "usage: specdec_generate --model DIR --ids 1,2,3 [--max-new N] [--no-eos]\n";
+  std::cerr << "usage: specdec_generate --model DIR --ids 1,2,3 [--max-new N] [--no-eos]\n"
+               "                        [--device cpu|cuda] [--dtype f32|bf16]\n";
   std::exit(2);
 }
 
@@ -38,7 +39,7 @@ std::vector<int32_t> parse_ids(const std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir, ids_arg;
+  std::string model_dir, ids_arg, device = "cpu", dtype = "f32";
   int max_new = 32;
   bool stop_at_eos = true;
   for (int i = 1; i < argc; ++i) {
@@ -51,20 +52,22 @@ int main(int argc, char** argv) {
     else if (a == "--ids") ids_arg = next();
     else if (a == "--max-new") max_new = std::stoi(next());
     else if (a == "--no-eos") stop_at_eos = false;
+    else if (a == "--device") device = next();
+    else if (a == "--dtype") dtype = next();
     else usage();
   }
   if (model_dir.empty() || ids_arg.empty()) usage();
 
   try {
     auto t0 = std::chrono::steady_clock::now();
-    auto model = specdec::CpuModel::load(model_dir);
+    auto model = specdec::load_model(model_dir, device, dtype);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const auto& cfg = model->config();
     std::cerr << "loaded " << model_dir << ": " << cfg.num_layers << " layers, hidden "
-              << cfg.hidden_size << ", " << model->weight_bytes() / (1 << 20) << " MiB fp32 in "
-              << load_s << " s\n"
-              << "matmul: " << specdec::ops::linear_backend() << ", threads: "
-              << specdec::ThreadPool::global().size() << "\n";
+              << cfg.hidden_size << ", on " << device << " (" << dtype << ") in " << load_s << " s\n";
+    if (device == "cpu")
+      std::cerr << "matmul: " << specdec::ops::linear_backend() << ", threads: "
+                << specdec::ThreadPool::global().size() << "\n";
 
     std::vector<int32_t> prompt = parse_ids(ids_arg);
     specdec::GenerateStats stats;

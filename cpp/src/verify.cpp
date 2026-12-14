@@ -26,9 +26,15 @@ VerifyResult verify_sample(std::span<const int32_t> drafts,
     const double r = rng.uniform();
     // "r < p/q" written as "r * q < p" so we never divide.
     if (r * q[i][x] < p[i][x]) continue;
+    // The draft's vocabulary may be shorter than the target's (Qwen2.5-7B
+    // pads its embedding table to 152064 rows, the 0.5B to 151936): tokens
+    // the draft cannot produce have q = 0.
     std::vector<double> residual(p[i].size());
     double total = 0;
-    for (size_t t = 0; t < residual.size(); ++t) total += (residual[t] = std::max(0.0, p[i][t] - q[i][t]));
+    for (size_t t = 0; t < residual.size(); ++t) {
+      const double qt = t < q[i].size() ? q[i][t] : 0.0;
+      total += (residual[t] = std::max(0.0, p[i][t] - qt));
+    }
     // total == 0 is only possible through rounding when p == q.
     const int tok = sample_index(total > 0 ? residual : p[i], rng);
     return {i, tok};

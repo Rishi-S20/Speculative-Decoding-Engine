@@ -133,6 +133,20 @@ TEST(VerifySample, BonusTokenComesFromLastRow) {
   expect_fits(counts, bonus);
 }
 
+TEST(VerifySample, DraftVocabularyMayBeShorter) {
+  // Target has 4 tokens, draft only knows the first 3 (padded tables).
+  const std::vector<double> p0 = {0.1, 0.2, 0.3, 0.4}, p1 = {0.25, 0.25, 0.25, 0.25};
+  const std::vector<double> q0 = {0.5, 0.25, 0.25};
+  Rng rng(11);
+  std::vector<double> counts(4);
+  for (int i = 0; i < 50000; ++i) {
+    std::vector<int32_t> d = {sample_index(q0, rng)};
+    auto r = verify_sample(d, {q0}, {p0, p1}, rng);
+    counts[r.accepted ? d[0] : r.next]++;
+  }
+  expect_fits(counts, p0);
+}
+
 TEST(CachedSequence, BranchingMatchesFreshModel) {
   auto m = tiny_model(1);
   CachedSequence cs(*m);

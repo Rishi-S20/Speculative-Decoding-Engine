@@ -13,6 +13,7 @@ endif()
 option(SPECDEC_USE_BLAS "Use a BLAS library for matrix multiplies (Accelerate on macOS, OpenBLAS etc. on Linux) if one is found" ON)
 option(SPECDEC_NATIVE "Optimise for this machine's CPU (-march=native / -mcpu=native)" ON)
 option(SPECDEC_BUILD_TESTS "Build the GoogleTest suite" ON)
+option(SPECDEC_CUDA "Build the CUDA backend (needs the CUDA toolkit; NVIDIA GPUs only)" OFF)
 
 # ---------------------------------------------------------------- library
 add_library(specdec
@@ -28,10 +29,11 @@ add_library(specdec
   src/cached_sequence.cpp
   src/drafter.cpp
   src/speculative.cpp
+  src/load.cpp
 )
 target_include_directories(specdec PUBLIC include)
 target_compile_options(specdec PRIVATE
-  $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>)
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-Wall -Wextra -Wpedantic>)
 
 find_package(Threads REQUIRED)
 target_link_libraries(specdec PUBLIC Threads::Threads)
@@ -41,9 +43,9 @@ if(SPECDEC_NATIVE)
   check_cxx_compiler_flag("-march=native" HAS_MARCH_NATIVE)
   check_cxx_compiler_flag("-mcpu=native" HAS_MCPU_NATIVE)
   if(HAS_MARCH_NATIVE)
-    target_compile_options(specdec PRIVATE -march=native)
+    target_compile_options(specdec PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
   elseif(HAS_MCPU_NATIVE)
-    target_compile_options(specdec PRIVATE -mcpu=native)
+    target_compile_options(specdec PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mcpu=native>)
   endif()
 endif()
 
@@ -69,6 +71,23 @@ if(SPECDEC_USE_BLAS)
   endif()
 endif()
 message(STATUS "specdec: BLAS backend = ${SPECDEC_BLAS_BACKEND}")
+
+# ---------------------------------------------------------------- CUDA
+if(SPECDEC_CUDA)
+  # Default GPU targets: T4 (75), A100 (80), A10/RTX 30xx (86), L4/RTX 40xx (89),
+  # H100 (90). Narrow with -DCMAKE_CUDA_ARCHITECTURES=89 for faster builds.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90)
+  endif()
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  find_package(CUDAToolkit REQUIRED)
+  target_sources(specdec PRIVATE src/cuda/cuda_model.cu)
+  target_compile_definitions(specdec PUBLIC SPECDEC_HAVE_CUDA)
+  target_link_libraries(specdec PUBLIC CUDA::cudart CUDA::cublas)
+  message(STATUS "specdec: CUDA backend ON (architectures ${CMAKE_CUDA_ARCHITECTURES})")
+endif()
 
 # ---------------------------------------------------------------- tools
 add_executable(specdec_generate tools/generate.cpp)
@@ -99,6 +118,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_tiny_model.cpp
     tests/test_speculative.cpp
     tests/test_reference.cpp
+    tests/test_cuda.cpp
   )
   target_link_libraries(specdec_tests PRIVATE specdec GTest::gtest_main)
   target_compile_definitions(specdec_tests PRIVATE

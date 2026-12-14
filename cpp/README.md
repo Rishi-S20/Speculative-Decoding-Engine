@@ -7,7 +7,7 @@ the reference it is checked against.
 | Roadmap step | Status |
 |---|---|
 | 2. Target model forward pass (CPU) | ✅ matches transformers to ~1e-4, greedy output identical |
-| 2. CUDA backend | ⏳ next (needs a rented NVIDIA GPU to run) |
+| 2. CUDA backend (cuBLAS + own kernels, f32 or bf16 weights) | ✍️ written and compiles (CI checks the build), **not yet run on a GPU**; see [Running on a GPU](#running-on-a-rented-gpu) |
 | 3. Speculative loop (greedy + rejection sampling) | ✅ same output and same per-round acceptance as the Python loop |
 | 4. KV cache rollback | basic version done (`truncate_cache`, `CachedSequence`); paged cache later |
 | 5–7. N-gram drafter, adaptive γ, advanced | ⏳ |
@@ -28,7 +28,8 @@ ctest --test-dir build           # unit tests, ~1 s, no downloads
 On a Mac the build links Apple's **Accelerate** framework for big matrix
 multiplies; on Linux it uses OpenBLAS if installed
 (`apt install libopenblas-dev`). Pass `-DSPECDEC_USE_BLAS=OFF` to use only
-the hand-written kernels.
+the hand-written kernels. `-DSPECDEC_CUDA=ON` adds the GPU backend (NVIDIA
+only, needs the CUDA toolkit; see below).
 
 ### Checking against the Python reference
 
@@ -108,6 +109,61 @@ ids=$(python ../python/scripts/tokenize_prompt.py "Write a quicksort in C.")
 # add --temperature 0.8 --seed 1 for rejection sampling
 ```
 
+## Running on a rented GPU
+
+The CUDA backend (`src/cuda/cuda_model.cu`) has the same `Model` interface,
+so the speculative loop runs on it unchanged. It has been compiled but never
+run, because there is no GPU where it was written. The first run is the test.
+
+Any NVIDIA card from the T4 up works. A 24 GB card (RTX 4090, L4, A10) fits
+the 7B target in bf16. On RunPod, Lambda, Vast.ai or Colab, pick an image with
+the CUDA toolkit (any `*-devel` CUDA 12 image), then:
+
+```bash
+git clone https://github.com/Rishi-S20/Speculative-Decoding-Engine && cd Speculative-Decoding-Engine/cpp
+apt-get update && apt-get install -y cmake libopenblas-dev     # if missing
+cmake -S . -B build -DSPECDEC_CUDA=ON          # add -DCMAKE_CUDA_ARCHITECTURES=89 (4090/L4) or 86 (A10/3090) to build faster
+cmake --build build -j
+scripts/download_models.sh                                   # 0.5B + 1.5B
+./build/specdec_tests --gtest_filter='Cuda*'                 # GPU vs CPU and vs transformers
+```
+
+The `Cuda*` tests check, in order: the GPU matches the CPU on a tiny random
+model (logits and every layer), batched equals one-at-a-time and rollback
+works, long sequences, bf16 weights are close, the real models match
+transformers (f32) and generate the same 64 greedy tokens, and speculative
+greedy on the GPU equals the reference. If something fails, the earliest
+failing test points at the problem, and `TinyModel*`-style comparisons say
+which layer.
+
+Then measure:
+
+```bash
+ids=$(python3 ../python/scripts/tokenize_prompt.py "Write a quicksort in C.")   # needs `pip install transformers`
+./build/specdec_speculative --device cuda --dtype f32 \
+    --draft ~/models/Qwen2.5-0.5B-Instruct --target ~/models/Qwen2.5-1.5B-Instruct \
+    --ids "$ids" --gamma 4 --max-new 256 --baseline
+
+# the 7B target (~15 GB in bf16):
+scripts/download_models.sh ~/models Qwen2.5-7B-Instruct
+./build/specdec_speculative --device cuda --dtype bf16 \
+    --draft ~/models/Qwen2.5-0.5B-Instruct --target ~/models/Qwen2.5-7B-Instruct \
+    --ids "$ids" --gamma 4 --max-new 256 --baseline
+```
+
+Notes:
+
+- `--dtype f32` keeps the exactness tests meaningful. `bf16` rounds weights
+  and matmul inputs, so greedy output drifts from the f32 reference after a
+  while (the plan's near-tie pitfall). Speculative greedy still equals plain
+  greedy at the same dtype, apart from rare near-ties.
+- Qwen2.5-7B pads its vocabulary to 152064 rows and the 0.5B to 151936. They
+  share a tokenizer, and the verifier treats tokens the draft can't produce as
+  q = 0.
+- This first version aims to be correct, not fast. Attention is a simple
+  one-block-per-head kernel, and decode launches about 10 small kernels per
+  layer. Profiling with Nsight and fusing kernels is step 7.
+
 ## Code tour
 
 Read in this order:
@@ -117,6 +173,8 @@ Read in this order:
 | `include/specdec/model.h` | The `Model` interface every backend implements: `forward(tokens, num_logits)` takes **several new tokens at once** (needed to verify γ drafts in one pass) and `truncate_cache(len)` forgets rejected drafts. |
 | `src/cpu_model.cpp` | The Qwen2 forward pass: embeddings → per layer RMSNorm, fused q/k/v projection (with bias), RoPE, grouped-query causal attention over the KV cache, o_proj, residual, RMSNorm, SwiGLU MLP, residual → final norm → tied lm_head. |
 | `src/ops_cpu.cpp` | The kernels: `linear` (threaded SIMD loop that reads each weight row once for up to 4 tokens, or BLAS for ≥ 16 rows), `rmsnorm`, `rope` (Hugging Face "rotate half" layout), `attention`, `silu_mul`, `softmax`, `argmax`. |
+| `src/cuda/cuda_model.cu` | The same forward pass on the GPU: cuBLAS `GemmEx` for the matmuls (f32, or bf16 weights with f32 accumulation), small kernels for embedding, RMSNorm, RoPE + KV-cache write, attention, SwiGLU. |
+| `src/load.cpp` | `load_model(dir, "cpu" or "cuda", "f32" or "bf16")`. |
 | `src/safetensors.cpp` | Memory-maps `.safetensors` files and converts BF16/F16 weights to float32. |
 | `src/json.cpp` | A small JSON parser for safetensors headers, `config.json` and the reference data. |
 | `src/thread_pool.cpp` | A persistent worker pool with `parallel_for`. |

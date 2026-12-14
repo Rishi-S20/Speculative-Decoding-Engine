@@ -1,0 +1,164 @@
+// CUDA backend tests. Compiled only with -DSPECDEC_CUDA=ON and skipped when
+// no GPU is visible. The CPU backend is the reference: it already matches
+// transformers (test_reference.cpp), so the GPU must match the CPU.
+#include <gtest/gtest.h>
+
+#ifdef SPECDEC_HAVE_CUDA
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+
+#include "specdec/cpu_model.h"
+#include "specdec/cuda_model.h"
+#include "specdec/drafter.h"
+#include "specdec/generate.h"
+#include "specdec/json.h"
+#include "specdec/ops.h"
+#include "specdec/safetensors.h"
+#include "specdec/speculative.h"
+#include "tiny_model.h"
+
+using namespace specdec;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::unique_ptr<CudaModel> tiny_cuda(uint32_t seed, WeightType t, int vocab = 61) {
+  return std::make_unique<CudaModel>(specdec::testing::tiny_config(vocab), specdec::testing::tiny_weights(seed), t);
+}
+
+double max_diff(std::span<const float> a, std::span<const float> b) {
+  double m = 0;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, double(std::fabs(a[i] - b[i])));
+  return m;
+}
+
+class Cuda : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!CudaModel::device_available()) GTEST_SKIP() << "no CUDA device";
+  }
+};
+
+const std::vector<int32_t> kSeq = {5, 17, 3, 60, 0, 22, 9, 9, 41, 13, 7, 2};
+
+std::string models_dir() {
+  if (const char* e = std::getenv("SPECDEC_MODELS_DIR")) return e;
+  if (const char* h = std::getenv("HOME")) return std::string(h) + "/models";
+  return "models";
+}
+
+}  // namespace
+
+TEST_F(Cuda, TinyModelMatchesCpu) {
+  auto cpu = specdec::testing::tiny_model(0);
+  auto gpu = tiny_cuda(0, WeightType::F32);
+  Logits a = cpu->forward(kSeq), b = gpu->forward(kSeq);
+  ASSERT_EQ(a.rows, b.rows);
+  EXPECT_LT(max_diff(a.data, b.data), 1e-4);
+
+  std::vector<std::vector<float>> hc, hg;
+  cpu->reset();
+  gpu->reset();
+  cpu->forward_with_hidden_states(kSeq, 1, &hc);
+  gpu->forward_with_hidden_states(kSeq, 1, &hg);
+  ASSERT_EQ(hc.size(), hg.size());
+  for (size_t l = 0; l < hc.size(); ++l) EXPECT_LT(max_diff(hc[l], hg[l]), 1e-4) << "layer " << l;
+}
+
+TEST_F(Cuda, BatchedEqualsOneAtATimeAndTruncate) {
+  auto gpu = tiny_cuda(0, WeightType::F32);
+  Logits all = gpu->forward(kSeq);
+  gpu->reset();
+  for (size_t i = 0; i < kSeq.size(); ++i) {
+    Logits one = gpu->forward(std::span(&kSeq[i], 1));
+    EXPECT_LT(max_diff(all.row(static_cast<int>(i)), one.row(0)), 1e-4) << i;
+  }
+  // Roll back 4 tokens and re-feed them: same logits as the first time.
+  gpu->truncate_cache(8);
+  Logits again = gpu->forward(std::span(kSeq).subspan(8));
+  for (int i = 0; i < 4; ++i) EXPECT_LT(max_diff(all.row(8 + i), again.row(i)), 1e-4);
+}
+
+TEST_F(Cuda, LongSequenceChunkedAttention) {
+  auto cpu = specdec::testing::tiny_model(3);
+  auto gpu = tiny_cuda(3, WeightType::F32);
+  std::vector<int32_t> seq(400);
+  for (size_t i = 0; i < seq.size(); ++i) seq[i] = static_cast<int32_t>((i * 13) % 61);
+  Logits a = cpu->forward(seq, 3), b = gpu->forward(seq, 3);
+  EXPECT_LT(max_diff(a.data, b.data), 2e-4);
+}
+
+TEST_F(Cuda, Bf16WeightsAreClose) {
+  auto f32 = tiny_cuda(0, WeightType::F32);
+  auto bf16 = tiny_cuda(0, WeightType::BF16);
+  Logits a = f32->forward(kSeq), b = bf16->forward(kSeq);
+  // bf16 keeps ~3 significant digits; this only guards against garbage.
+  EXPECT_LT(max_diff(a.data, b.data), 0.1);
+}
+
+// Real models: logits against the Python reference, and greedy generation.
+TEST_F(Cuda, QwenMatchesReference) {
+  const std::string ref_dir = SPECDEC_REFERENCE_DIR;
+  for (std::string role : {"draft", "target"}) {
+    fs::path dir = fs::path(models_dir()) / (role == "draft" ? "Qwen2.5-0.5B-Instruct" : "Qwen2.5-1.5B-Instruct");
+    if (!fs::exists(dir / "config.json")) GTEST_SKIP() << "models not found under " << models_dir();
+    auto m = CudaModel::load(dir.string(), WeightType::F32);
+    SafeTensors ref(ref_dir + "/logits_" + role + ".safetensors");
+    auto ids64 = ref.to_int("input_ids");
+    std::vector<int32_t> ids(ids64.begin(), ids64.end());
+    Logits got = m->forward(ids);
+    double d = max_diff(got.data, ref.to_float("logits"));
+    std::cout << "  [" << role << "] CUDA f32 logits max |diff| vs transformers: " << d << "\n";
+    EXPECT_LT(d, 2e-3);
+
+    auto doc = json::parse_file(ref_dir + "/reference.json");
+    int bf16_same = 0, total = 0;
+    auto mb = CudaModel::load(dir.string(), WeightType::BF16);
+    for (const auto& p : doc.at("prompts").as_array()) {
+      auto pid = p.at("prompt_ids").as_int_vector();
+      std::vector<int32_t> prompt(pid.begin(), pid.end());
+      auto want64 = p.at(role == "draft" ? "draft_greedy" : "target_greedy").as_int_vector();
+      std::vector<int32_t> want(want64.begin(), want64.end());
+      GenerateStats st;
+      auto out = greedy_generate(*m, prompt, static_cast<int>(want.size()), {}, &st);
+      EXPECT_EQ(out, want) << role << " " << p.at("task").as_string();
+      std::cout << "  [" << role << "] " << p.at("task").as_string() << ": " << st.decode_tokens_per_second()
+                << " tokens/s (f32)\n";
+      auto outb = greedy_generate(*mb, prompt, static_cast<int>(want.size()));
+      // Count the matching prefix: bf16 rounding eventually changes the text.
+      size_t k = 0;
+      while (k < want.size() && outb[k] == want[k]) ++k;
+      bf16_same += static_cast<int>(k);
+      total += static_cast<int>(want.size());
+    }
+    std::cout << "  [" << role << "] bf16 greedy matches f32 for " << bf16_same << "/" << total
+              << " tokens (prefix per prompt)\n";
+  }
+}
+
+TEST_F(Cuda, SpeculativeGreedyMatchesReference) {
+  fs::path d = fs::path(models_dir()) / "Qwen2.5-0.5B-Instruct", t = fs::path(models_dir()) / "Qwen2.5-1.5B-Instruct";
+  if (!fs::exists(d / "config.json") || !fs::exists(t / "config.json")) GTEST_SKIP() << "models not found";
+  auto draft = CudaModel::load(d.string(), WeightType::F32);
+  auto target = CudaModel::load(t.string(), WeightType::F32);
+  auto doc = json::parse_file(std::string(SPECDEC_REFERENCE_DIR) + "/reference.json");
+  for (const auto& p : doc.at("prompts").as_array()) {
+    auto pid = p.at("prompt_ids").as_int_vector();
+    std::vector<int32_t> prompt(pid.begin(), pid.end());
+    auto want64 = p.at("target_greedy").as_int_vector();
+    std::vector<int32_t> want(want64.begin(), want64.end());
+    SpecConfig cfg;
+    cfg.gamma = 4;
+    cfg.max_new_tokens = static_cast<int>(want.size());
+    ModelDrafter drafter(*draft);
+    SpecStats st;
+    EXPECT_EQ(speculative_generate(drafter, *target, prompt, cfg, &st), want) << p.at("task").as_string();
+    std::cout << "  " << p.at("task").as_string() << ": alpha " << st.acceptance_rate() << ", "
+              << st.tokens_per_second() << " tokens/s\n";
+  }
+}
+
+#endif  // SPECDEC_HAVE_CUDA

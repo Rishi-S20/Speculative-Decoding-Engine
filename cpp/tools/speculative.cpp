@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "specdec/cpu_model.h"
+#include "specdec/load.h"
 #include "specdec/generate.h"
 #include "specdec/speculative.h"
 
@@ -25,7 +25,8 @@ namespace {
 void usage() {
   std::cerr << "usage: specdec_speculative --draft DIR --target DIR --ids 1,2,3 [--gamma 4]\n"
                "                           [--max-new 128] [--temperature 0] [--seed 0]\n"
-               "                           [--baseline] [--no-eos]\n";
+               "                           [--baseline] [--no-eos]\n"
+               "                           [--device cpu|cuda] [--dtype f32|bf16]\n";
   std::exit(2);
 }
 
@@ -45,7 +46,7 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string draft_dir, target_dir, ids_arg;
+  std::string draft_dir, target_dir, ids_arg, device = "cpu", dtype = "f32";
   specdec::SpecConfig cfg;
   bool baseline = false, stop_at_eos = true;
   for (int i = 1; i < argc; ++i) {
@@ -63,15 +64,19 @@ int main(int argc, char** argv) {
     else if (a == "--seed") cfg.seed = std::stoull(next());
     else if (a == "--baseline") baseline = true;
     else if (a == "--no-eos") stop_at_eos = false;
+    else if (a == "--device") device = next();
+    else if (a == "--dtype") dtype = next();
     else usage();
   }
   if (draft_dir.empty() || target_dir.empty() || ids_arg.empty()) usage();
 
   try {
-    auto draft = specdec::CpuModel::load(draft_dir);
-    auto target = specdec::CpuModel::load(target_dir);
-    if (draft->config().vocab_size != target->config().vocab_size)
-      throw std::runtime_error("draft and target vocabularies differ");
+    auto draft = specdec::load_model(draft_dir, device, dtype);
+    auto target = specdec::load_model(target_dir, device, dtype);
+    // Same tokenizer is required; the embedding tables may be padded to
+    // different sizes (Qwen2.5-7B: 152064 rows, 0.5B: 151936).
+    if (draft->config().vocab_size > target->config().vocab_size)
+      throw std::runtime_error("draft vocabulary is larger than the target's");
     if (stop_at_eos) cfg.eos_ids = target->config().eos_token_ids;
     auto prompt = parse_ids(ids_arg);
 
