@@ -117,6 +117,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_ops.cpp
     tests/test_tiny_model.cpp
     tests/test_speculative.cpp
+    tests/test_rollback.cpp
     tests/test_reference.cpp
     tests/test_cuda.cpp
   )
