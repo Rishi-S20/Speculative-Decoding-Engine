@@ -30,6 +30,7 @@ add_library(specdec
   src/drafter.cpp
   src/speculative.cpp
   src/load.cpp
+  src/kv_cache.cpp
 )
 target_include_directories(specdec PUBLIC include)
 target_compile_options(specdec PRIVATE
@@ -118,6 +119,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_tiny_model.cpp
     tests/test_speculative.cpp
     tests/test_rollback.cpp
+    tests/test_kv_cache.cpp
     tests/test_reference.cpp
     tests/test_cuda.cpp
   )
