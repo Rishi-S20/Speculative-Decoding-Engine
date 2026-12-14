@@ -20,7 +20,7 @@ Output: "The cat sat on the mat."  ← 4 tokens from one big-model pass
 | Directory | Status | What |
 |---|---|---|
 | [`python/`](python) | ✅ step 1 | Reference implementation in PyTorch + 🤗 transformers: hand-written accept/reject loop, tests, benchmarks, acceptance rates, and saved reference logits for checking the C++ engine. |
-| [`cpp/`](cpp) | ✅ steps 2–4 (CPU; CUDA written, untested on a GPU) · ⏳ steps 5–7 | The C++20 / CUDA engine: Qwen2 forward pass (CPU done, matches transformers token for token), speculative loop (done: 1.4–1.5× on code/math on CPU), KV cache rollback, n-gram drafter, adaptive γ. |
+| [`cpp/`](cpp) | ✅ steps 2–6 (CPU; CUDA written, untested on a GPU) · ⏳ step 7 | The C++20 / CUDA engine: Qwen2 forward pass (CPU done, matches transformers token for token), speculative loop (done: 1.4–1.5× on code/math on CPU), KV cache rollback, n-gram drafter, adaptive γ. |
 
 Model pair for development: **Qwen2.5-0.5B-Instruct** (draft) →
 **Qwen2.5-1.5B-Instruct** (target), later a 7B target on a rented GPU.
