@@ -137,7 +137,14 @@ if [[ "${SKIP_TESTS:-0}" != 1 ]]; then
   note "## Tests"
   note ""
   note "$tests_status."
-  [[ -n "$failed" ]] && { note ""; note "Failed:"; note "$failed"; }
+  if [[ -n "$failed" ]]; then
+    note ""; note "Failed:"; note "$failed"
+    # GoogleTest's assertion messages, so the summary alone shows what was off.
+    note ""; note '```'
+    awk '/: Failure$/ {on = 1} /^\[/ {on = 0} on' "$OUT/tests_cuda.log" | sed 's|^/.*/cpp/|cpp/|' | head -60 \
+      | tee -a "$summary" >/dev/null
+    note '```'
+  fi
   # The tests print speeds, diffs and per-shape tokens/round; keep them.
   if grep -q '^  ' "$OUT/tests_cuda.log"; then
     note ""; note '```'; grep '^  ' "$OUT/tests_cuda.log" | tee -a "$summary" >/dev/null; note '```'
