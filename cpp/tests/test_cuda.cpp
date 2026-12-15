@@ -32,6 +32,8 @@ std::unique_ptr<CudaModel> tiny_cuda(uint32_t seed, WeightType t, int vocab = 61
 }
 
 double max_diff(std::span<const float> a, std::span<const float> b) {
+  EXPECT_EQ(a.size(), b.size());
+  if (a.size() != b.size()) return INFINITY;
   double m = 0;
   for (size_t i = 0; i < a.size(); ++i) m = std::max(m, double(std::fabs(a[i] - b[i])));
   return m;
@@ -125,13 +127,62 @@ TEST_F(Cuda, RollbackRandomWalkMatchesCpu) {
   }
 }
 
-TEST_F(Cuda, LongSequenceChunkedAttention) {
+TEST_F(Cuda, LongSequence) {
   auto cpu = specdec::testing::tiny_model(3);
   auto gpu = tiny_cuda(3, WeightType::F32);
   std::vector<int32_t> seq(400);
   for (size_t i = 0; i < seq.size(); ++i) seq[i] = static_cast<int32_t>((i * 13) % 61);
   Logits a = cpu->forward(seq, 3), b = gpu->forward(seq, 3);
   EXPECT_LT(max_diff(a.data, b.data), 2e-4);
+}
+
+// Same, with the attention scratch capped so the 400 tokens go through
+// attention in chunks of 7 (4 heads x 400 rows of scores each).
+TEST_F(Cuda, ChunkedAttention) {
+  auto cpu = specdec::testing::tiny_model(3);
+  auto gpu = tiny_cuda(3, WeightType::F32);
+  gpu->set_attention_scratch_limit(4 * 400 * 7);
+  std::vector<int32_t> seq(400);
+  for (size_t i = 0; i < seq.size(); ++i) seq[i] = static_cast<int32_t>((i * 13) % 61);
+  Logits a = cpu->forward(seq), b = gpu->forward(seq);
+  EXPECT_LT(max_diff(a.data, b.data), 2e-4);
+}
+
+// The KV cache starts at 256 rows; growing it must keep the cached rows.
+TEST_F(Cuda, CacheGrowthKeepsRows) {
+  auto cpu = specdec::testing::tiny_model(5);
+  auto gpu = tiny_cuda(5, WeightType::F32);
+  std::vector<int32_t> seq(300);
+  for (size_t i = 0; i < seq.size(); ++i) seq[i] = static_cast<int32_t>((i * 7 + 3) % 61);
+  gpu->forward(std::span(seq).subspan(0, 200));  // capacity 256
+  Logits got = gpu->forward(std::span(seq).subspan(200));  // grows past 256, copying 200 rows
+  EXPECT_LT(max_diff(got.data, cpu->forward(seq, 100).data), 2e-4);
+}
+
+// num_logits = 0 still fills the cache (like the CPU) and returns no rows.
+TEST_F(Cuda, ZeroLogitsStillCaches) {
+  auto cpu = specdec::testing::tiny_model(0);
+  auto gpu = tiny_cuda(0, WeightType::F32);
+  Logits none = gpu->forward(std::span(kSeq).subspan(0, 8), 0);
+  EXPECT_EQ(none.rows, 0);
+  EXPECT_EQ(gpu->cache_len(), 8);
+  Logits rest = gpu->forward(std::span(kSeq).subspan(8));
+  EXPECT_LT(max_diff(rest.data, cpu->forward(kSeq, 4).data), 1e-4);
+}
+
+// Tree attention through the chunked path, on a tree hanging off a long prefix.
+TEST_F(Cuda, TreeWithChunkedAttention) {
+  auto cpu = specdec::testing::tiny_model(6);
+  auto gpu = tiny_cuda(6, WeightType::F32);
+  gpu->set_attention_scratch_limit(4 * 60 * 3);  // 3 tokens per chunk
+  std::vector<int32_t> prefix(50);
+  for (size_t i = 0; i < prefix.size(); ++i) prefix[i] = static_cast<int32_t>((i * 11) % 61);
+  const std::vector<int32_t> tokens = {10, 11, 12, 13, 14, 15, 16, 17};
+  const std::vector<int> parents = {-1, 0, 1, 0, 3, 3, -1, 6};
+  cpu->forward(prefix);
+  gpu->forward(prefix);
+  Logits a = cpu->forward_tree(tokens, parents), b = gpu->forward_tree(tokens, parents);
+  EXPECT_LT(max_diff(a.data, b.data), 1e-4);
 }
 
 TEST_F(Cuda, Bf16WeightsAreClose) {
