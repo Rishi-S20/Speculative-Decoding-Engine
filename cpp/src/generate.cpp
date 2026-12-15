@@ -1,59 +1,60 @@
 #include "specdec/generate.h"
 
-#include <algorithm>
-#include <chrono>
-
+#include "loop_util.h"
 #include "specdec/ops.h"
 
 namespace specdec {
 
-std::vector<int32_t> greedy_generate(Model& model, std::span<const int32_t> prompt,
-                                     int max_new_tokens, std::span<const int> eos_ids,
-                                     GenerateStats* stats) {
-  using clock = std::chrono::steady_clock;
+using detail::Clock;
+using detail::seconds_since;
+
+namespace {
+
+// Prefill the prompt in one pass, then feed back one token at a time.
+// `pick` turns the last row of logits into the next token.
+template <class Pick>
+std::vector<int32_t> decode(Model& model, std::span<const int32_t> prompt, int max_new_tokens,
+                            std::span<const int> eos_ids, Pick pick, GenerateStats* stats) {
   std::vector<int32_t> out;
   if (max_new_tokens <= 0) return out;
   model.reset();
 
-  auto t0 = clock::now();
+  const auto t0 = Clock::now();
   Logits logits = model.forward(prompt, /*num_logits=*/1);
-  auto t1 = clock::now();
-  int32_t tok = ops::argmax(logits.last());
-  out.push_back(tok);
-
-  while (static_cast<int>(out.size()) < max_new_tokens &&
-         std::find(eos_ids.begin(), eos_ids.end(), tok) == eos_ids.end()) {
-    logits = model.forward(std::span<const int32_t>(&tok, 1));
-    tok = ops::argmax(logits.last());
+  const double prefill_s = seconds_since(t0);
+  const auto t1 = Clock::now();
+  while (true) {
+    const int32_t tok = pick(logits.last());
     out.push_back(tok);
+    if (static_cast<int>(out.size()) >= max_new_tokens || detail::is_eos(eos_ids, tok)) break;
+    logits = model.forward(std::span<const int32_t>(&tok, 1));
   }
-  auto t2 = clock::now();
 
   if (stats) {
-    stats->prefill_seconds = std::chrono::duration<double>(t1 - t0).count();
-    stats->decode_seconds = std::chrono::duration<double>(t2 - t1).count();
+    stats->prefill_seconds = prefill_s;
+    stats->decode_seconds = seconds_since(t1);
     stats->prompt_tokens = static_cast<int>(prompt.size());
     stats->generated_tokens = static_cast<int>(out.size());
   }
   return out;
 }
 
+}  // namespace
+
+std::vector<int32_t> greedy_generate(Model& model, std::span<const int32_t> prompt,
+                                     int max_new_tokens, std::span<const int> eos_ids,
+                                     GenerateStats* stats) {
+  return decode(model, prompt, max_new_tokens, eos_ids,
+                [](std::span<const float> row) { return ops::argmax(row); }, stats);
+}
+
 std::vector<int32_t> sample_generate(Model& model, std::span<const int32_t> prompt,
                                      int max_new_tokens, double temperature, Rng& rng,
                                      std::span<const int> eos_ids) {
-  std::vector<int32_t> out;
-  if (max_new_tokens <= 0) return out;
-  model.reset();
-  Logits logits = model.forward(prompt, 1);
-  while (true) {
-    int32_t tok = sample_index(probs_from_logits(logits.last(), temperature), rng);
-    out.push_back(tok);
-    if (static_cast<int>(out.size()) >= max_new_tokens ||
-        std::find(eos_ids.begin(), eos_ids.end(), tok) != eos_ids.end())
-      break;
-    logits = model.forward(std::span<const int32_t>(&tok, 1));
-  }
-  return out;
+  return decode(
+      model, prompt, max_new_tokens, eos_ids,
+      [&](std::span<const float> row) { return sample_index(probs_from_logits(row, temperature), rng); },
+      nullptr);
 }
 
 }  // namespace specdec

@@ -8,21 +8,20 @@
 // Prints the generated ids on stdout and statistics on stderr. --baseline
 // also runs plain decoding with the target alone, for the speedup, and (when
 // greedy) checks the outputs are identical.
-#include <chrono>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <vector>
 
-#include "specdec/load.h"
+#include "cli_util.h"
 #include "specdec/generate.h"
+#include "specdec/load.h"
 #include "specdec/speculative.h"
 
 namespace {
 
-void usage() {
+[[noreturn]] void usage() {
   std::cerr << "usage: specdec_speculative --draft DIR --target DIR --ids 1,2,3 [--gamma 4]\n"
                "                           [--max-new 128] [--temperature 0] [--seed 0]\n"
                "                           [--baseline] [--no-eos]\n"
@@ -30,61 +29,49 @@ void usage() {
   std::exit(2);
 }
 
-std::vector<int32_t> parse_ids(const std::string& s) {
-  std::vector<int32_t> ids;
-  std::stringstream ss(s);
-  std::string item;
-  while (std::getline(ss, item, ','))
-    if (!item.empty()) ids.push_back(static_cast<int32_t>(std::stol(item)));
-  return ids;
-}
-
-double seconds_since(std::chrono::steady_clock::time_point t) {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string draft_dir, target_dir, ids_arg, device = "cpu", dtype = "f32";
-  specdec::SpecConfig cfg;
-  bool baseline = false, stop_at_eos = true;
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    auto next = [&]() -> std::string {
-      if (i + 1 >= argc) usage();
-      return argv[++i];
-    };
-    if (a == "--draft") draft_dir = next();
-    else if (a == "--target") target_dir = next();
-    else if (a == "--ids") ids_arg = next();
-    else if (a == "--gamma") cfg.gamma = std::stoi(next());
-    else if (a == "--max-new") cfg.max_new_tokens = std::stoi(next());
-    else if (a == "--temperature") cfg.temperature = std::stod(next());
-    else if (a == "--seed") cfg.seed = std::stoull(next());
-    else if (a == "--baseline") baseline = true;
-    else if (a == "--no-eos") stop_at_eos = false;
-    else if (a == "--device") device = next();
-    else if (a == "--dtype") dtype = next();
-    else usage();
-  }
-  if (draft_dir.empty() || target_dir.empty() || ids_arg.empty()) usage();
-
+  using namespace specdec;
   try {
-    auto draft = specdec::load_model(draft_dir, device, dtype);
-    auto target = specdec::load_model(target_dir, device, dtype);
+    std::string draft_dir, target_dir, ids_arg, device = "cpu", dtype = "f32";
+    SpecConfig cfg;
+    bool baseline = false, stop_at_eos = true;
+    for (int i = 1; i < argc; ++i) {
+      const std::string a = argv[i];
+      auto next = [&]() -> std::string {
+        if (i + 1 >= argc) usage();
+        return argv[++i];
+      };
+      if (a == "--draft") draft_dir = next();
+      else if (a == "--target") target_dir = next();
+      else if (a == "--ids") ids_arg = next();
+      else if (a == "--gamma") cfg.gamma = std::stoi(next());
+      else if (a == "--max-new") cfg.max_new_tokens = std::stoi(next());
+      else if (a == "--temperature") cfg.temperature = std::stod(next());
+      else if (a == "--seed") cfg.seed = std::stoull(next());
+      else if (a == "--baseline") baseline = true;
+      else if (a == "--no-eos") stop_at_eos = false;
+      else if (a == "--device") device = next();
+      else if (a == "--dtype") dtype = next();
+      else usage();
+    }
+    if (draft_dir.empty() || target_dir.empty() || ids_arg.empty()) usage();
+
+    auto draft = load_model(draft_dir, device, dtype);
+    auto target = load_model(target_dir, device, dtype);
     // Same tokenizer is required; the embedding tables may be padded to
     // different sizes (Qwen2.5-7B: 152064 rows, 0.5B: 151936).
     if (draft->config().vocab_size > target->config().vocab_size)
       throw std::runtime_error("draft vocabulary is larger than the target's");
     if (stop_at_eos) cfg.eos_ids = target->config().eos_token_ids;
-    auto prompt = parse_ids(ids_arg);
+    auto prompt = cli::parse_ids(ids_arg);
 
-    specdec::ModelDrafter drafter(*draft);
-    specdec::SpecStats st;
+    ModelDrafter drafter(*draft);
+    SpecStats st;
     auto t0 = std::chrono::steady_clock::now();
-    auto out = specdec::speculative_generate(drafter, *target, prompt, cfg, &st);
-    double spec_s = seconds_since(t0);
+    auto out = speculative_generate(drafter, *target, prompt, cfg, &st);
+    const double spec_s = cli::seconds_since(t0);
 
     for (size_t i = 0; i < out.size(); ++i) std::cout << (i ? "," : "") << out[i];
     std::cout << "\n";
@@ -101,12 +88,12 @@ int main(int argc, char** argv) {
       t0 = std::chrono::steady_clock::now();
       std::vector<int32_t> base;
       if (cfg.temperature > 0) {
-        specdec::Rng rng(cfg.seed);
-        base = specdec::sample_generate(*target, prompt, cfg.max_new_tokens, cfg.temperature, rng, cfg.eos_ids);
+        Rng rng(cfg.seed);
+        base = sample_generate(*target, prompt, cfg.max_new_tokens, cfg.temperature, rng, cfg.eos_ids);
       } else {
-        base = specdec::greedy_generate(*target, prompt, cfg.max_new_tokens, cfg.eos_ids);
+        base = greedy_generate(*target, prompt, cfg.max_new_tokens, cfg.eos_ids);
       }
-      double base_s = seconds_since(t0);
+      const double base_s = cli::seconds_since(t0);
       std::cerr << "baseline:    " << base.size() << " tokens in " << base_s << " s ("
                 << base.size() / base_s << " tokens/s)\n"
                 << "speedup:     " << base_s / spec_s * out.size() / base.size() << "x\n";

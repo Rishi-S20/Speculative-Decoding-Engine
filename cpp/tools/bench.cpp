@@ -1,29 +1,35 @@
-// Benchmark drafters and γ across task types (roadmap step 5).
+// Benchmark drafters and γ across task types.
 //
-//   specdec_bench --draft ~/models/Qwen2.5-0.5B-Instruct \
-//                 --target ~/models/Qwen2.5-1.5B-Instruct \
-//                 --prompts bench/prompts.json --max-new 128 \
-//                 --configs baseline,model:2,model:4,model:8,ngram:4,ngram:8,combined:4 \
-//                           (also: adaptive, stop:8, adaptive-stop: step 6; \
-//                            tree:5x2x2 = depth x width x branch: step 7) \
-//                 --out bench/results_cpu.json [--device cuda --dtype bf16] [--tasks code,json]
+//   specdec_bench --draft ~/models/Qwen2.5-0.5B-Instruct
+//                 --target ~/models/Qwen2.5-1.5B-Instruct
+//                 --prompts bench/prompts.json --max-new 128
+//                 --configs baseline,model:4,ngram:4,combined:4,adaptive-stop,tree:4x2x2
+//                 --out results.json [--tasks code,json] [--device cuda --dtype bf16]
+//
+// Configs (the first must be baseline; speedups are relative to it):
+//   baseline        plain greedy decoding with the target
+//   model:N         draft model, γ = N              ngram:N     n-gram lookup, γ = N
+//   combined:N      n-gram, else the draft model    stop:N      draft model, stops below
+//   adaptive        draft model, γ chosen each round                0.4 confidence, γ <= N
+//   adaptive-stop   both of the above               tree:DxWxB  token tree: depth x width x branch
+// N defaults to 4 (8 for stop); the tree shape defaults to 5x2x2.
 //
 // Every config runs greedily on every prompt. Greedy speculative output must
 // equal the baseline's token for token; any difference is reported (it would
 // be a bug, or a floating-point near-tie on GPU in bf16). Prints a summary
 // table per task and writes every run to --out as JSON.
-#include <chrono>
-#include <cstdio>
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <sstream>
-#include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "cli_util.h"
 #include "specdec/generate.h"
 #include "specdec/json.h"
 #include "specdec/load.h"
@@ -36,10 +42,7 @@ using namespace specdec;
 namespace {
 
 struct Config {
-  // baseline | model | ngram | combined | adaptive (model drafter, adaptive γ)
-  // | stop (model drafter that stops below 0.4 confidence, max γ given)
-  // | adaptive-stop (both) | tree (tree:DxWxB, depth x width x branch; step 7)
-  std::string kind;
+  std::string kind;  // see the list above
   int gamma = 0;
   TreeShape tree;
   std::string name() const {
@@ -57,83 +60,111 @@ struct Run {
   bool matches_baseline = true;
 };
 
-std::vector<std::string> split(const std::string& s, char sep) {
-  std::vector<std::string> out;
-  std::stringstream ss(s);
-  std::string item;
-  while (std::getline(ss, item, sep))
-    if (!item.empty()) out.push_back(item);
-  return out;
-}
-
 [[noreturn]] void usage() {
   std::cerr << "usage: specdec_bench --draft DIR --target DIR --prompts FILE [--max-new N]\n"
-               "                     [--configs baseline,model:4,ngram:4,combined:4] [--tasks a,b]\n"
-               "                     [--out FILE] [--device cpu|cuda] [--dtype f32|bf16]\n";
+               "                     [--configs baseline,model:4,...] [--tasks a,b]\n"
+               "                     [--out FILE] [--device cpu|cuda] [--dtype f32|bf16]\n"
+               "configs: baseline | model:N | ngram:N | combined:N | stop:N | adaptive\n"
+               "         | adaptive-stop | tree:DxWxB\n";
   std::exit(2);
 }
 
-double now() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+// Parses one --configs entry such as "model:4" or "tree:4x2x2"; nullopt if malformed.
+std::optional<Config> parse_config(const std::string& entry) {
+  const auto parts = cli::split(entry, ':');
+  if (parts.empty() || parts.size() > 2) return std::nullopt;
+  Config c;
+  c.kind = parts[0];
+  const bool has_arg = parts.size() == 2;
+  if (c.kind == "tree") {
+    const auto dims = cli::split(has_arg ? parts[1] : "5x2x2", 'x');
+    if (dims.size() != 3) return std::nullopt;
+    c.tree = TreeShape{std::stoi(dims[0]), std::stoi(dims[1]), std::stoi(dims[2])};
+  } else if (c.kind == "model" || c.kind == "ngram" || c.kind == "combined" || c.kind == "stop") {
+    c.gamma = has_arg ? std::stoi(parts[1]) : (c.kind == "stop" ? 8 : 4);
+  } else if (c.kind == "baseline" || c.kind == "adaptive" || c.kind == "adaptive-stop") {
+    if (has_arg) return std::nullopt;  // these choose γ themselves
+  } else {
+    return std::nullopt;
+  }
+  return c;
+}
+
+// Runs one non-baseline config on one prompt and returns its output.
+std::vector<int32_t> run_config(const Config& c, Model& target, Model* draft,
+                                std::span<const int32_t> prompt, int max_new,
+                                const std::vector<int>& eos, SpecStats& st) {
+  if (c.kind == "tree") {
+    TreeDrafter drafter(*draft, c.tree);
+    return tree_speculative_generate(drafter, target, prompt, max_new, eos, &st);
+  }
+  SpecConfig sc;
+  sc.gamma = c.gamma;
+  sc.max_new_tokens = max_new;
+  sc.eos_ids = eos;
+  AdaptiveGamma policy;
+  if (c.kind == "adaptive" || c.kind == "adaptive-stop") sc.gamma_policy = &policy;
+
+  NgramDrafter ngram(target.config().vocab_size);
+  if (c.kind == "ngram") return speculative_generate(ngram, target, prompt, sc, &st);
+  const bool stop = c.kind == "stop" || c.kind == "adaptive-stop";
+  ModelDrafter model(*draft, stop ? 0.4 : 0.0);
+  if (c.kind == "combined") {
+    CombinedDrafter both(ngram, model);
+    return speculative_generate(both, target, prompt, sc, &st);
+  }
+  return speculative_generate(model, target, prompt, sc, &st);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string draft_dir, target_dir, prompts_path, out_path, device = "cpu", dtype = "f32";
-  std::string configs_arg = "baseline,model:2,model:4,model:8,ngram:4,ngram:8,combined:4", tasks_arg;
-  int max_new = 128;
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    auto next = [&]() -> std::string {
-      if (i + 1 >= argc) usage();
-      return argv[++i];
-    };
-    if (a == "--draft") draft_dir = next();
-    else if (a == "--target") target_dir = next();
-    else if (a == "--prompts") prompts_path = next();
-    else if (a == "--out") out_path = next();
-    else if (a == "--configs") configs_arg = next();
-    else if (a == "--tasks") tasks_arg = next();
-    else if (a == "--max-new") max_new = std::stoi(next());
-    else if (a == "--device") device = next();
-    else if (a == "--dtype") dtype = next();
-    else usage();
-  }
-  if (target_dir.empty() || prompts_path.empty()) usage();
-
-  std::vector<Config> configs;
-  bool need_draft = false;
-  for (const auto& c : split(configs_arg, ',')) {
-    auto parts = split(c, ':');
-    Config cfg;
-    cfg.kind = parts[0];
-    if (cfg.kind == "tree") {
-      auto dims = split(parts.size() > 1 ? parts[1] : "5x2x2", 'x');
-      if (dims.size() != 3) usage();
-      cfg.tree = TreeShape{std::stoi(dims[0]), std::stoi(dims[1]), std::stoi(dims[2])};
-    } else if (parts.size() > 1) {
-      cfg.gamma = std::stoi(parts[1]);
-    }
-    static const std::vector<std::string> kinds = {"baseline", "model", "ngram", "combined",
-                                                   "adaptive", "stop", "adaptive-stop", "tree"};
-    if (std::find(kinds.begin(), kinds.end(), cfg.kind) == kinds.end()) usage();
-    if (cfg.kind != "baseline" && cfg.kind != "ngram") need_draft = true;
-    configs.push_back(cfg);
-  }
-  if (configs.empty() || configs[0].kind != "baseline") {
-    std::cerr << "the first config must be baseline (speedups are relative to it)\n";
-    return 2;
-  }
-  if (need_draft && draft_dir.empty()) usage();
-
   try {
+    std::string draft_dir, target_dir, prompts_path, out_path, device = "cpu", dtype = "f32";
+    std::string configs_arg = "baseline,model:2,model:4,model:8,ngram:4,ngram:8,combined:4", tasks_arg;
+    int max_new = 128;
+    for (int i = 1; i < argc; ++i) {
+      const std::string a = argv[i];
+      auto next = [&]() -> std::string {
+        if (i + 1 >= argc) usage();
+        return argv[++i];
+      };
+      if (a == "--draft") draft_dir = next();
+      else if (a == "--target") target_dir = next();
+      else if (a == "--prompts") prompts_path = next();
+      else if (a == "--out") out_path = next();
+      else if (a == "--configs") configs_arg = next();
+      else if (a == "--tasks") tasks_arg = next();
+      else if (a == "--max-new") max_new = std::stoi(next());
+      else if (a == "--device") device = next();
+      else if (a == "--dtype") dtype = next();
+      else usage();
+    }
+    if (target_dir.empty() || prompts_path.empty()) usage();
+
+    std::vector<Config> configs;
+    bool need_draft = false;
+    for (const auto& entry : cli::split(configs_arg, ',')) {
+      auto c = parse_config(entry);
+      if (!c) {
+        std::cerr << "bad config '" << entry << "'\n";
+        usage();
+      }
+      if (c->kind != "baseline" && c->kind != "ngram") need_draft = true;
+      configs.push_back(*c);
+    }
+    if (configs.empty() || configs[0].kind != "baseline") {
+      std::cerr << "the first config must be baseline (speedups are relative to it)\n";
+      return 2;
+    }
+    if (need_draft && draft_dir.empty()) usage();
+
     auto target = load_model(target_dir, device, dtype);
     std::unique_ptr<Model> draft;
     if (need_draft) draft = load_model(draft_dir, device, dtype);
     const auto eos = target->config().eos_token_ids;
     auto doc = json::parse_file(prompts_path);
-    std::vector<std::string> only = split(tasks_arg, ',');
+    const std::vector<std::string> only = cli::split(tasks_arg, ',');
 
     std::vector<Run> runs;
     for (const auto& [task, items] : doc.at("tasks").as_object()) {
@@ -148,46 +179,19 @@ int main(int argc, char** argv) {
           r.config = c.name();
           r.prompt = static_cast<int>(k);
           std::vector<int32_t> out;
-          double t0 = now();
+          const auto t0 = std::chrono::steady_clock::now();
           if (c.kind == "baseline") {
             out = greedy_generate(*target, prompt, max_new, eos);
-          } else if (c.kind == "tree") {
-            TreeDrafter td(*draft, c.tree);
+          } else {
             SpecStats st;
-            out = tree_speculative_generate(td, *target, prompt, max_new, eos, &st);
+            out = run_config(c, *target, draft.get(), prompt, max_new, eos, st);
             r.rounds = st.rounds;
             r.drafted = st.drafted;
             r.accepted = st.accepted;
             r.draft_seconds = st.draft_seconds;
             r.mean_gamma = st.rounds ? double(st.drafted) / st.rounds : 0;
-          } else {
-            SpecConfig sc;
-            sc.gamma = c.gamma;
-            sc.max_new_tokens = max_new;
-            sc.eos_ids = eos;
-            SpecStats st;
-            NgramDrafter ngram(target->config().vocab_size);
-            const bool stop = c.kind == "stop" || c.kind == "adaptive-stop";
-            const bool adaptive = c.kind == "adaptive" || c.kind == "adaptive-stop";
-            std::unique_ptr<ModelDrafter> md;
-            if (draft) md = std::make_unique<ModelDrafter>(*draft, stop ? 0.4 : 0.0);
-            AdaptiveGamma policy;
-            if (adaptive) sc.gamma_policy = &policy;
-            if (stop && !adaptive && sc.gamma == 0) sc.gamma = 8;
-            std::unique_ptr<CombinedDrafter> both;
-            if (md) both = std::make_unique<CombinedDrafter>(ngram, *md);
-            Drafter* d = c.kind == "ngram"      ? static_cast<Drafter*>(&ngram)
-                         : c.kind == "combined" ? static_cast<Drafter*>(both.get())
-                                                : static_cast<Drafter*>(md.get());
-            out = speculative_generate(*d, *target, prompt, sc, &st);
-            r.rounds = st.rounds;
-            r.drafted = st.drafted;
-            r.accepted = st.accepted;
-            r.draft_seconds = st.draft_seconds;
-            for (int g : st.gamma_per_round) r.mean_gamma += g;
-            if (st.rounds) r.mean_gamma /= st.rounds;
           }
-          r.seconds = now() - t0;
+          r.seconds = cli::seconds_since(t0);
           r.tokens = static_cast<int>(out.size());
           if (c.kind == "baseline") base_out = out;
           else r.matches_baseline = (out == base_out);
@@ -200,7 +204,10 @@ int main(int argc, char** argv) {
     }
 
     // ---- summary: per task and config, totals over prompts
-    struct Agg { double sec = 0, base_sec = 0, gamma_rounds = 0; int tokens = 0, rounds = 0, drafted = 0, accepted = 0, mismatches = 0; };
+    struct Agg {
+      double sec = 0, base_sec = 0;
+      int tokens = 0, rounds = 0, drafted = 0, accepted = 0, mismatches = 0;
+    };
     std::map<std::string, std::map<std::string, Agg>> agg;
     std::map<std::pair<std::string, int>, double> base_time;
     for (const auto& r : runs)
@@ -214,7 +221,6 @@ int main(int argc, char** argv) {
       a.drafted += r.drafted;
       a.accepted += r.accepted;
       a.mismatches += !r.matches_baseline;
-      a.gamma_rounds += r.mean_gamma * r.rounds;
     }
     std::cout << "\n| Task | Config | Tokens/s | Speedup | α | Tokens per target pass | Mean γ (tree: nodes) |\n|---|---|---|---|---|---|---|\n";
     for (const auto& [task, by_cfg] : agg)
@@ -228,7 +234,7 @@ int main(int argc, char** argv) {
         else
           std::cout << (a.drafted ? double(a.accepted) / a.drafted : 0) << " | "
                     << (a.rounds ? double(a.accepted + a.rounds) / a.rounds : 0) << " | "
-                    << (a.rounds ? a.gamma_rounds / a.rounds : 0) << " |"
+                    << (a.rounds ? double(a.drafted) / a.rounds : 0) << " |"
                     << (a.mismatches ? " ⚠ " + std::to_string(a.mismatches) + " differ" : "") << "\n";
       }
 
