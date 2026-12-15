@@ -24,8 +24,15 @@ std::vector<float> concat(std::initializer_list<std::vector<float>> parts) {
 
 }  // namespace
 
+namespace {
+ModelConfig validated(ModelConfig c) {
+  c.validate();
+  return c;
+}
+}  // namespace
+
 CpuModel::CpuModel(ModelConfig config, const WeightFn& w, int kv_block_size)
-    : cfg_((config.validate(), std::move(config))),
+    : cfg_(validated(std::move(config))),
       kv_(cfg_.num_layers, cfg_.kv_dim(), kv_block_size) {
   const int64_t H = cfg_.hidden_size, I = cfg_.intermediate_size, V = cfg_.vocab_size;
   const int64_t Q = cfg_.q_dim(), KV = cfg_.kv_dim();
@@ -61,7 +68,7 @@ std::unique_ptr<CpuModel> CpuModel::load(const std::string& dir) {
   // vice versa; trust the file.
   if (!st.contains("lm_head.weight")) cfg.tie_word_embeddings = true;
   return std::make_unique<CpuModel>(
-      cfg, [&](const std::string& name, const std::vector<int64_t>& shape) {
+      std::move(cfg), [&](const std::string& name, const std::vector<int64_t>& shape) {
         return st.to_float(name, shape);
       });
 }
@@ -138,28 +145,22 @@ Logits CpuModel::run(std::span<const int32_t> tokens, const TokenTree::Layout* t
     throw std::runtime_error("CpuModel: sequence of " + std::to_string(past + n) +
                              " tokens exceeds max_position_embeddings");
 
+  for (int i = 0; i < n; ++i)
+    if (tokens[i] < 0 || tokens[i] >= V)
+      throw std::runtime_error("CpuModel::forward: token id " + std::to_string(tokens[i]) + " out of range");
+
+  // RoPE angles depend only on positions, so build them once for all layers.
   std::vector<int> positions(n);
   if (tree) positions = tree->positions;  // tree nodes sit at base + depth
   else
     for (int i = 0; i < n; ++i) positions[i] = past + i;
+  const int half = cfg_.head_dim / 2;
+  std::vector<float> rope_cos(static_cast<size_t>(n) * half), rope_sin(rope_cos.size());
+  ops::rope_tables(positions.data(), n, cfg_.head_dim, cfg_.rope_theta, rope_cos.data(), rope_sin.data());
 
-  // Residual stream x [n, H] starts as the token embeddings.
-  std::vector<float> x(static_cast<size_t>(n) * H);
-  for (int i = 0; i < n; ++i) {
-    const int t = tokens[i];
-    if (t < 0 || t >= V) throw std::runtime_error("CpuModel::forward: token id " + std::to_string(t) + " out of range");
-  }
-  // All inputs are valid: claim cache rows past..past+n-1 (may move the pool).
-  kv_.resize(past + n);
-  for (int i = 0; i < n; ++i) {
-    const int t = tokens[i];
-    std::memcpy(&x[static_cast<size_t>(i) * H], &embed_[static_cast<size_t>(t) * H], H * sizeof(float));
-  }
-  if (hidden_states) {
-    hidden_states->clear();
-    hidden_states->push_back(x);
-  }
-
+  // Scratch, allocated before the cache grows so a failed allocation leaves
+  // the cache as it was.
+  std::vector<float> x(static_cast<size_t>(n) * H);  // residual stream
   std::vector<float> h(static_cast<size_t>(n) * H);
   std::vector<float> qkv(static_cast<size_t>(n) * QKV);
   std::vector<float> q(static_cast<size_t>(n) * Q);
@@ -168,8 +169,18 @@ Logits CpuModel::run(std::span<const int32_t> tokens, const TokenTree::Layout* t
   std::vector<float> gate_up(static_cast<size_t>(n) * 2 * I);
   std::vector<float> act(static_cast<size_t>(n) * I);
 
+  // Claim cache rows past..past+n-1 (may move the pool).
+  kv_.resize(past + n);
+  // The residual stream starts as the token embeddings.
+  for (int i = 0; i < n; ++i)
+    std::memcpy(&x[static_cast<size_t>(i) * H], &embed_[static_cast<size_t>(tokens[i]) * H], H * sizeof(float));
+  if (hidden_states) {
+    hidden_states->clear();
+    hidden_states->push_back(x);
+  }
+
   for (int l = 0; l < cfg_.num_layers; ++l) {
-    Layer& L = layers_[l];
+    const Layer& L = layers_[l];
 
     // ---- attention block
     ops::rmsnorm(x.data(), L.attn_norm.data(), n, H, cfg_.rms_norm_eps, h.data());
@@ -183,9 +194,10 @@ Logits CpuModel::run(std::span<const int32_t> tokens, const TokenTree::Layout* t
       std::memcpy(&q[static_cast<size_t>(i) * Q], row, Q * sizeof(float));
       std::memcpy(kc, row + Q, KV * sizeof(float));
       std::memcpy(kv_.v_row(l, past + i), row + Q + KV, KV * sizeof(float));
-      ops::rope(kc, 1, cfg_.num_kv_heads, cfg_.head_dim, &positions[i], cfg_.rope_theta);
+      ops::rope_apply(kc, 1, cfg_.num_kv_heads, cfg_.head_dim, &rope_cos[static_cast<size_t>(i) * half],
+                      &rope_sin[static_cast<size_t>(i) * half]);
     }
-    ops::rope(q.data(), n, cfg_.num_heads, cfg_.head_dim, positions.data(), cfg_.rope_theta);
+    ops::rope_apply(q.data(), n, cfg_.num_heads, cfg_.head_dim, rope_cos.data(), rope_sin.data());
 
     if (tree)
       ops::attention_tree(q.data(), kv_.view(l), n, tree_.base(), tree->offsets.data(),
@@ -199,10 +211,7 @@ Logits CpuModel::run(std::span<const int32_t> tokens, const TokenTree::Layout* t
     // ---- MLP block (SwiGLU)
     ops::rmsnorm(x.data(), L.mlp_norm.data(), n, H, cfg_.rms_norm_eps, h.data());
     ops::linear(h.data(), n, H, L.wgate_up.data(), nullptr, 2 * I, gate_up.data());
-    for (int i = 0; i < n; ++i) {
-      const float* gu = &gate_up[static_cast<size_t>(i) * 2 * I];
-      ops::silu_mul(gu, gu + I, I, &act[static_cast<size_t>(i) * I]);
-    }
+    ops::swiglu(gate_up.data(), n, I, act.data());
     ops::linear(act.data(), n, I, L.wdown.data(), nullptr, H, proj.data());
     ops::add_inplace(x.data(), proj.data(), static_cast<int64_t>(n) * H);
 

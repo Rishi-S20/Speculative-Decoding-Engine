@@ -21,6 +21,15 @@ std::vector<float> randn(size_t n, uint32_t seed) {
   return v;
 }
 
+// A contiguous (unpaged) cache: row p of k/v holds position p.
+KvView contiguous(const std::vector<float>& k, const std::vector<float>& v, int kv_dim) {
+  KvView kv;
+  kv.k = k.data();
+  kv.v = v.data();
+  kv.kv_dim = kv_dim;
+  return kv;
+}
+
 }  // namespace
 
 TEST(ThreadPool, CoversEveryIndexOnce) {
@@ -36,12 +45,13 @@ TEST(ThreadPool, CoversEveryIndexOnce) {
 }
 
 TEST(Ops, LinearMatchesNaive) {
-  for (int n : {1, 3, 4, 7}) {
+  // 1-7 rows take the SIMD loop; 16 and 33 take BLAS when the build has it.
+  for (int n : {1, 3, 4, 7, 16, 33}) {
     const int in = 37, out = 53;
     auto x = randn(n * in, 1), w = randn(out * in, 2), b = randn(out, 3);
     std::vector<float> y(n * out), y_ref(n * out);
     ops::linear(x.data(), n, in, w.data(), b.data(), out, y.data());
-    ops::linear_reference(x.data(), n, in, w.data(), b.data(), out, y_ref.data());
+    ops::linear_threaded(x.data(), n, in, w.data(), b.data(), out, y_ref.data());
     for (int i = 0; i < n; ++i)
       for (int j = 0; j < out; ++j) {
         double s = b[j];
@@ -93,6 +103,19 @@ TEST(Ops, RopeDotProductDependsOnlyOnRelativePosition) {
   EXPECT_NEAR(score(10, 7), score(110, 107), 1e-4);
 }
 
+TEST(Ops, SwigluMatchesNaive) {
+  // Enough rows that the thread pool's chunks start and end mid-row.
+  const int n = 7, width = 1500;
+  auto gate_up = randn(static_cast<size_t>(n) * 2 * width, 21);
+  std::vector<float> out(static_cast<size_t>(n) * width);
+  ops::swiglu(gate_up.data(), n, width, out.data());
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < width; ++j) {
+      const float g = gate_up[i * 2 * width + j], u = gate_up[i * 2 * width + width + j];
+      ASSERT_EQ(out[i * width + j], g / (1.0f + std::exp(-g)) * u) << i << "," << j;
+    }
+}
+
 TEST(Ops, SoftmaxAndArgmax) {
   std::vector<float> x = {1000.f, 1000.f, -1000.f};
   ops::softmax(x.data(), 3);
@@ -106,7 +129,7 @@ TEST(Ops, AttentionMatchesNaiveCausalGqa) {
   const int past = 3, n = 4, heads = 4, kv_heads = 2, d = 8, total = past + n;
   auto q = randn(n * heads * d, 7), k = randn(total * kv_heads * d, 8), v = randn(total * kv_heads * d, 9);
   std::vector<float> out(n * heads * d);
-  ops::attention(q.data(), k.data(), v.data(), n, past, heads, kv_heads, d, out.data());
+  ops::attention(q.data(), contiguous(k, v, kv_heads * d), n, past, heads, kv_heads, d, out.data());
   for (int i = 0; i < n; ++i)
     for (int h = 0; h < heads; ++h) {
       int kvh = h / (heads / kv_heads), len = past + i + 1;
@@ -141,7 +164,7 @@ TEST(Ops, PagedAttentionMatchesContiguous) {
     std::copy(&v[p * kvd], &v[p * kvd] + kvd, cache.v_row(0, p));
   }
   std::vector<float> a(n * heads * d), b(n * heads * d);
-  ops::attention(q.data(), k.data(), v.data(), n, past, heads, kv_heads, d, a.data());
+  ops::attention(q.data(), contiguous(k, v, kvd), n, past, heads, kv_heads, d, a.data());
   ops::attention(q.data(), cache.view(0), n, past, heads, kv_heads, d, b.data());
   EXPECT_EQ(a, b);
 }
