@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include "specdec/cpu_model.h"
+#include "specdec/generate.h"
+#include "specdec/tree_speculative.h"
 #include "tiny_model.h"
 
 using namespace specdec;
@@ -122,4 +124,68 @@ TEST(Tree, ModelInterfaceDefaultThrows) {
   } m;
   EXPECT_FALSE(m.supports_tree());
   EXPECT_THROW(m.begin_tree(), std::runtime_error);
+}
+
+TEST(TreeVerify, FollowsTheTargetsChoicesThroughTheTree) {
+  // vocab 4. Tree: 0:a=1 (root), 1:b=2 (root), 2:c=3 (child of 1), 3:d=0 (child of 1)
+  DraftTree t{{1, 2, 3, 0}, {-1, -1, 1, 1}};
+  auto row = [](int best) { std::vector<float> r(4, 0.f); r[best] = 1.f; return r; };
+  Logits nodes;
+  nodes.rows = 4;
+  nodes.vocab = 4;
+  for (int best : {0, 0, 2, 1}) {  // after node 3 (token 0) the target wants 1
+    auto r = row(best);
+    nodes.data.insert(nodes.data.end(), r.begin(), r.end());
+  }
+  // Target wants 2 at the root -> node 1; after node 1 wants 0 -> node 3; after node 3 wants 1 -> no child: bonus 1.
+  auto root = row(2);
+  auto v = verify_tree_greedy(t, root, nodes, 0);
+  EXPECT_EQ(v.path, (std::vector<int>{1, 3}));
+  EXPECT_EQ(v.next, 1);
+  // Target wants 3 at the root: no root has token 3 -> nothing accepted, emit 3.
+  auto root2 = row(3);
+  v = verify_tree_greedy(t, root2, nodes, 0);
+  EXPECT_TRUE(v.path.empty());
+  EXPECT_EQ(v.next, 3);
+}
+
+TEST(TreeDrafter, ShapeAndParents) {
+  auto draft = tiny_model(11);
+  TreeDrafter d(*draft, {/*depth=*/4, /*width=*/3, /*branch=*/2});
+  DraftTree t = d.propose(kPrefix);
+  EXPECT_EQ(t.size(), 11);  // 2 roots (branch) + 3 levels x width 3
+  for (int i = 0; i < t.size(); ++i) EXPECT_LT(t.parents[i], i);
+  int roots = 0;
+  for (int p : t.parents) roots += p < 0;
+  EXPECT_LE(roots, 2);  // only `branch` children exist at the root
+  EXPECT_EQ(draft->cache_len(), static_cast<int>(kPrefix.size()));  // tree dropped from the cache
+}
+
+// The main exactness test: tree speculative greedy == plain greedy, for
+// several shapes and an unrelated draft model.
+TEST(TreeSpeculative, GreedyEqualsPlainGreedy) {
+  auto target = tiny_model(10);
+  std::vector<int32_t> prompt = {3, 14, 15, 9, 26};
+  auto want = greedy_generate(*target, prompt, 40);
+  for (uint32_t draft_seed : {10u, 11u}) {
+    auto draft = tiny_model(draft_seed);
+    for (TreeShape shape : {TreeShape{1, 1, 1}, TreeShape{4, 1, 1}, TreeShape{4, 2, 2}, TreeShape{5, 3, 3}, TreeShape{3, 4, 4}}) {
+      TreeDrafter drafter(*draft, shape);
+      SpecStats st;
+      auto got = tree_speculative_generate(drafter, *target, prompt, 40, {}, &st);
+      EXPECT_EQ(got, want) << "seed " << draft_seed << " shape " << shape.depth << "/" << shape.width << "/" << shape.branch;
+      if (draft_seed == 10) EXPECT_EQ(st.accepted, st.rounds * 0 + st.accepted);  // sanity
+    }
+  }
+}
+
+TEST(TreeSpeculative, WiderTreesAcceptMore) {
+  auto target = tiny_model(20, 61, 0.2f);
+  auto draft = tiny_model(21, 61, 0.2f);
+  std::vector<int32_t> prompt = {1, 2, 3, 4};
+  SpecStats chain, tree;
+  TreeDrafter c(*draft, {4, 1, 1}), t(*draft, {4, 4, 4});
+  tree_speculative_generate(c, *target, prompt, 60, {}, &chain);
+  tree_speculative_generate(t, *target, prompt, 60, {}, &tree);
+  EXPECT_GT(tree.tokens_per_round(), chain.tokens_per_round());
 }

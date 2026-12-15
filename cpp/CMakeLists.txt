@@ -33,6 +33,7 @@ add_library(specdec
   src/kv_cache.cpp
   src/ngram_drafter.cpp
   src/gamma_policy.cpp
+  src/tree_speculative.cpp
 )
 target_include_directories(specdec PUBLIC include)
 target_compile_options(specdec PRIVATE
