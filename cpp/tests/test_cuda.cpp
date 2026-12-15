@@ -46,6 +46,23 @@ class Cuda : public ::testing::Test {
 
 const std::vector<int32_t> kSeq = {5, 17, 3, 60, 0, 22, 9, 9, 41, 13, 7, 2};
 
+// cuBLAS has no bf16 GEMM on some older GPUs (e.g. the P100, sm_60) and
+// reports CUBLAS_STATUS_NOT_SUPPORTED (15). bf16 tests skip there; any other
+// error still fails them.
+bool bf16_gemm_supported() {
+  static const bool ok = [] {
+    try {
+      tiny_cuda(0, WeightType::BF16)->forward(kSeq);
+      return true;
+    } catch (const std::runtime_error& e) {
+      if (std::string(e.what()).find("status 15") == std::string::npos) return true;  // let the test fail
+      std::cout << "  bf16 GEMM not supported on this GPU: " << e.what() << "\n";
+      return false;
+    }
+  }();
+  return ok;
+}
+
 std::string models_dir() {
   if (const char* e = std::getenv("SPECDEC_MODELS_DIR")) return e;
   if (const char* h = std::getenv("HOME")) return std::string(h) + "/models";
@@ -118,6 +135,7 @@ TEST_F(Cuda, LongSequenceChunkedAttention) {
 }
 
 TEST_F(Cuda, Bf16WeightsAreClose) {
+  if (!bf16_gemm_supported()) GTEST_SKIP() << "no bf16 GEMM on this GPU";
   auto f32 = tiny_cuda(0, WeightType::F32);
   auto bf16 = tiny_cuda(0, WeightType::BF16);
   Logits a = f32->forward(kSeq), b = bf16->forward(kSeq);
@@ -142,7 +160,8 @@ TEST_F(Cuda, QwenMatchesReference) {
 
     auto doc = json::parse_file(ref_dir + "/reference.json");
     int bf16_same = 0, total = 0;
-    auto mb = CudaModel::load(dir.string(), WeightType::BF16);
+    const bool bf16 = bf16_gemm_supported();
+    auto mb = bf16 ? CudaModel::load(dir.string(), WeightType::BF16) : nullptr;
     for (const auto& p : doc.at("prompts").as_array()) {
       auto pid = p.at("prompt_ids").as_int_vector();
       std::vector<int32_t> prompt(pid.begin(), pid.end());
@@ -153,6 +172,7 @@ TEST_F(Cuda, QwenMatchesReference) {
       EXPECT_EQ(out, want) << role << " " << p.at("task").as_string();
       std::cout << "  [" << role << "] " << p.at("task").as_string() << ": " << st.decode_tokens_per_second()
                 << " tokens/s (f32)\n";
+      if (!bf16) continue;
       auto outb = greedy_generate(*mb, prompt, static_cast<int>(want.size()));
       // Count the matching prefix: bf16 rounding eventually changes the text.
       size_t k = 0;
@@ -160,8 +180,9 @@ TEST_F(Cuda, QwenMatchesReference) {
       bf16_same += static_cast<int>(k);
       total += static_cast<int>(want.size());
     }
-    std::cout << "  [" << role << "] bf16 greedy matches f32 for " << bf16_same << "/" << total
-              << " tokens (prefix per prompt)\n";
+    if (bf16)
+      std::cout << "  [" << role << "] bf16 greedy matches f32 for " << bf16_same << "/" << total
+                << " tokens (prefix per prompt)\n";
   }
 }
 
