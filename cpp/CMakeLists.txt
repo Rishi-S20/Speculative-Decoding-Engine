@@ -130,6 +130,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_gamma.cpp
     tests/test_tree.cpp
     tests/test_token_tree.cpp
+    tests/test_tree_backends.cpp
     tests/test_reference.cpp
     tests/test_cuda.cpp
   )
