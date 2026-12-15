@@ -68,7 +68,7 @@ TEST(Tree, KeepPathLeavesCacheAsIfOnlyThePathWasFed) {
       const int past = static_cast<int>(kPrefix.size());
       m->forward(kPrefix);
       m->forward_tree(kTokens, kParents);
-      m->keep_tree_path(past, path);
+      m->keep_tree_path(path);
       ASSERT_EQ(m->cache_len(), past + static_cast<int>(path.size()));
       // Continue with two more tokens: must match a model that saw prefix + path.
       std::vector<int32_t> next = {40, 41};
@@ -88,8 +88,38 @@ TEST(Tree, RejectsBadParents) {
   m->forward(kPrefix);
   m->forward_tree(kTokens, kParents);
   // Not a root-to-node path: node 3's parent is 0, not a root.
-  EXPECT_THROW(m->keep_tree_path(static_cast<int>(kPrefix.size()), std::vector<int>{3, 4}), std::invalid_argument);
+  EXPECT_THROW(m->keep_tree_path(std::vector<int>{3, 4}), std::invalid_argument);
+  EXPECT_THROW(m->forward(kPrefix), std::runtime_error);  // tree still open
   m->reset();
   EXPECT_THROW(m->forward_tree(std::vector<int32_t>{1, 2}, std::vector<int>{-1, 1}), std::invalid_argument);
   EXPECT_THROW(m->forward_tree(std::vector<int32_t>{1, 2}, std::vector<int>{-1}), std::invalid_argument);
+}
+
+// Growing a tree level by level (how the draft model builds it) must give the
+// same logits as feeding the whole tree at once.
+TEST(Tree, GrowingLevelByLevelEqualsOneShot) {
+  auto a = tiny_model(1), b = tiny_model(1);
+  a->forward(kPrefix);
+  b->forward(kPrefix);
+  Logits once = a->forward_tree(kTokens, kParents);
+  b->begin_tree();
+  // Same nodes, added in three calls; parents refer to the whole tree.
+  Logits p1 = b->forward_tree(std::span(kTokens).subspan(0, 3), std::span(kParents).subspan(0, 3));
+  Logits p2 = b->forward_tree(std::span(kTokens).subspan(3, 3), std::span(kParents).subspan(3, 3));
+  Logits p3 = b->forward_tree(std::span(kTokens).subspan(6), std::span(kParents).subspan(6));
+  for (int i = 0; i < 3; ++i) expect_rows_near(once.row(i), p1.row(i), "call 1");
+  for (int i = 0; i < 3; ++i) expect_rows_near(once.row(3 + i), p2.row(i), "call 2");
+  for (int i = 0; i < 2; ++i) expect_rows_near(once.row(6 + i), p3.row(i), "call 3");
+}
+
+TEST(Tree, ModelInterfaceDefaultThrows) {
+  struct NoTree : Model {
+    ModelConfig c;
+    const ModelConfig& config() const override { return c; }
+    Logits forward(std::span<const int32_t>, int) override { return {}; }
+    int cache_len() const override { return 0; }
+    void truncate_cache(int) override {}
+  } m;
+  EXPECT_FALSE(m.supports_tree());
+  EXPECT_THROW(m.begin_tree(), std::runtime_error);
 }

@@ -44,22 +44,11 @@ class CpuModel : public Model {
   Logits forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
                                     std::vector<std::vector<float>>* hidden_states);
 
-  // ---- Tree verification (step 7)
-  //
-  // Feed a tree of new tokens in one pass. parents[i] is the index of node
-  // i's parent among `tokens` (it must be < i), or -1 if node i follows the
-  // last cached token directly. Node i gets position cache_len() + depth(i)
-  // and attends to the whole cache plus its own ancestors, so its logits are
-  // exactly those of the sequence cache + (root..i path). All nodes are
-  // appended to the cache in node order; call keep_tree_path() afterwards.
-  // Returns logits for every node.
-  Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents);
-
-  // After forward_tree() fed nodes at rows past..past+n-1: keep the rows of
-  // `path` (node indices, root first, each the parent of the next) and move
-  // them to rows past, past+1, ..., then drop the other nodes. Their keys
-  // were rotated for position past + depth, which is exactly where they land.
-  void keep_tree_path(int past, std::span<const int> path);
+  // Token trees (step 7); see Model.
+  bool supports_tree() const override { return true; }
+  void begin_tree() override;
+  Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) override;
+  void keep_tree_path(std::span<const int> path) override;
 
   size_t weight_bytes() const;
   const PagedKvCache& kv_cache() const { return kv_; }
@@ -76,11 +65,19 @@ class CpuModel : public Model {
     std::vector<float> wdown;      // [hidden, intermediate]
   };
 
-  Logits run(std::span<const int32_t> tokens, std::span<const int> parents, int num_logits,
+  // Tree layout for run(): positions per new token and, in CSR form, the
+  // extra (tree) cache rows each may attend to besides rows < base.
+  struct TreeInput {
+    int base = 0;
+    std::vector<int> positions, offsets, rows;
+  };
+  Logits run(std::span<const int32_t> tokens, const TreeInput* tree, int num_logits,
              std::vector<std::vector<float>>* hidden_states);
 
   ModelConfig cfg_;
-  std::vector<int> tree_parents_;  // parents from the last forward_tree(), for checking paths
+  // Open tree: cache rows >= tree_base_ are tree nodes (-1: no open tree).
+  int tree_base_ = -1;
+  std::vector<int> tree_parents_, tree_depth_;
   std::vector<float> embed_;    // [vocab, hidden]
   std::vector<float> norm_;     // [hidden]
   std::vector<float> lm_head_;  // [vocab, hidden]; empty when tied to embed_

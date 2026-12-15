@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <span>
 #include <vector>
 
@@ -49,6 +50,31 @@ class Model {
   virtual void truncate_cache(int len) = 0;
 
   void reset() { truncate_cache(0); }
+
+  // ---- Token trees (step 7, tree drafting). Optional; the default throws.
+  //
+  //   begin_tree()            the next nodes hang off the current cache
+  //   forward_tree(t, p)      add nodes; p[i] = index of node i's parent in
+  //                           the tree (all nodes since begin_tree, this call's
+  //                           included), or -1 for a child of the last cached
+  //                           token. Node i sits at position base + depth and
+  //                           attends to the pre-tree cache plus its ancestors,
+  //                           so its logits are those of the sequence
+  //                           cache + root..i path. Returns logits per node.
+  //                           Can be called repeatedly to grow the tree.
+  //   keep_tree_path(path)    keep one root-to-node path (tree node indices,
+  //                           root first) as ordinary cached tokens and drop
+  //                           every other node; closes the tree.
+  // truncate_cache() also closes an open tree.
+  virtual bool supports_tree() const { return false; }
+  virtual void begin_tree() { no_tree(); }
+  virtual Logits forward_tree(std::span<const int32_t>, std::span<const int>) { no_tree(); }
+  virtual void keep_tree_path(std::span<const int>) { no_tree(); }
+
+ private:
+  [[noreturn]] static void no_tree();
 };
+
+inline void Model::no_tree() { throw std::runtime_error("this model backend does not support token trees"); }
 
 }  // namespace specdec

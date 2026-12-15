@@ -224,26 +224,27 @@ void attention(const float* q, const KvView& kv, int n, int past, int num_heads,
   }, min_chunk);
 }
 
-void attention_tree(const float* q, const KvView& kv, int n, int past, const uint8_t* visible,
-                    int num_heads, int num_kv_heads, int head_dim, float* out) {
+void attention_tree(const float* q, const KvView& kv, int n, int base, const int* extra_offsets,
+                    const int* extra_rows, int num_heads, int num_kv_heads, int head_dim, float* out) {
   const int group = num_heads / num_kv_heads;
   const int64_t q_stride = static_cast<int64_t>(num_heads) * head_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  const int64_t work_per_task = static_cast<int64_t>(past + n) * head_dim * 2;
+  int max_extra = 0;
+  for (int i = 0; i < n; ++i) max_extra = std::max(max_extra, extra_offsets[i + 1] - extra_offsets[i]);
+  const int64_t work_per_task = static_cast<int64_t>(base + max_extra) * head_dim * 2;
   const int64_t min_chunk = std::max<int64_t>(1, 65536 / work_per_task);
   ThreadPool::global().parallel_for(static_cast<int64_t>(n) * num_heads, [&](int64_t t0, int64_t t1) {
-    std::vector<float> scores(past + n);
-    std::vector<int> rows(past + n);
+    std::vector<float> scores(base + max_extra);
+    std::vector<int> rows(base + max_extra);
     for (int64_t t = t0; t < t1; ++t) {
       const int i = static_cast<int>(t / num_heads);
       const int h = static_cast<int>(t % num_heads);
       const int kvh = h / group;
-      // Cache rows this token may attend to: all of the past, then its
-      // ancestors (and itself) among the new tokens.
+      // Cache rows this token may attend to: everything before the tree,
+      // then its ancestors (and itself) inside the tree.
       int len = 0;
-      for (int s = 0; s < past; ++s) rows[len++] = s;
-      for (int j = 0; j < n; ++j)
-        if (visible[static_cast<size_t>(i) * n + j]) rows[len++] = past + j;
+      for (int s = 0; s < base; ++s) rows[len++] = s;
+      for (int e = extra_offsets[i]; e < extra_offsets[i + 1]; ++e) rows[len++] = extra_rows[e];
       const float* qi = q + i * q_stride + static_cast<int64_t>(h) * head_dim;
       for (int r = 0; r < len; ++r)
         scores[r] = dot(qi, kv.k_row(rows[r]) + static_cast<int64_t>(kvh) * head_dim, head_dim) * scale;
