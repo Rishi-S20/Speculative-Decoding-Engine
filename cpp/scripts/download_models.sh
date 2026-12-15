@@ -23,8 +23,10 @@ for model in "${models[@]}"; do
   mkdir -p "$dest/$model"
   fetch "$model" config.json
   fetch "$model" generation_config.json
-  # Big models are split into shards listed in an index file.
-  if curl -fsIL "https://huggingface.co/Qwen/$model/resolve/main/model.safetensors.index.json" >/dev/null 2>&1; then
+  # Big models are split into shards listed in an index file. (Check for a
+  # local index first, so re-running offline works.)
+  if [[ -s "$dest/$model/model.safetensors.index.json" ]] ||
+     curl -fsIL "https://huggingface.co/Qwen/$model/resolve/main/model.safetensors.index.json" >/dev/null 2>&1; then
     fetch "$model" model.safetensors.index.json
     for shard in $(grep -o 'model-[0-9]*-of-[0-9]*\.safetensors' "$dest/$model/model.safetensors.index.json" | sort -u); do
       fetch "$model" "$shard"

@@ -1,10 +1,20 @@
+# Python
 __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
 venv/
+
 # C++ build output
 build/
 build-*/
 cmake-build-*/
+
+# Model checkpoints and partial downloads (cpp/scripts/download_models.sh)
+models/
+*.part
+
+# Editors and OS
+.vscode/
+.idea/
 .DS_Store

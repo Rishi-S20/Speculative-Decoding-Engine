@@ -1,3 +1,8 @@
+# CPU benchmark: chain versus tree drafting
+
+Qwen2.5-0.5B-Instruct drafting for Qwen2.5-1.5B-Instruct on a 4-core x86 CPU (float32, OpenBLAS), greedy, 128 new tokens, 4 prompts per task from `prompts.json`. Every speculative output equals the baseline's. Raw runs: `results_cpu_step7.json`.
+
+`specdec_bench --configs baseline,model:4,tree:4x1x1,tree:4x2x2,tree:6x2x2,tree:4x3x3`
 
 | Task | Config | Tokens/s | Speedup | α | Tokens per target pass | Mean γ (tree: nodes) |
 |---|---|---|---|---|---|---|
