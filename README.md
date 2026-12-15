@@ -80,11 +80,10 @@ between runs.
 
 ## How it works
 
-Generating a token with a large model is limited by memory bandwidth: every
-step streams all of the weights from memory to produce a single token. Scoring
-five tokens in one pass costs about the same as scoring one, because the
-weights are read once either way. Speculative decoding puts that spare compute
-to use.
+Generating a token is limited by memory bandwidth: every step streams all of
+the model's weights to produce one token. Scoring five tokens in one pass
+costs about the same as scoring one, and speculative decoding puts that spare
+compute to use.
 
 ```
 Draft model guesses γ tokens:   "The cat sat" → [on] [the] [mat] [and]
@@ -92,41 +91,27 @@ Target checks all in ONE pass:  [on] ✓ [the] ✓ [mat] ✓ [and] ✗ (wanted [
 Output: "The cat sat on the mat."  ← 4 tokens from one big-model pass
 ```
 
-Each round has four steps:
+Each round drafts γ tokens, verifies them with one target pass, keeps the
+drafts up to the first disagreement (plus one token from the target itself),
+and rolls the rest back out of the KV caches. With sampling, the
+accept/reject rule from Leviathan et al. keeps the output distributed exactly
+as the target's. The [Python README](python/README.md#how-the-loop-works)
+walks through it.
 
-1. **Draft.** A cheap drafter proposes γ tokens.
-2. **Verify.** The target runs once over all γ drafts and returns γ+1 rows of
-   logits: its own prediction at every draft position, plus one more.
-3. **Accept.** Drafts are kept while they agree with the target. Greedy
-   decoding accepts a draft if it equals the target's argmax. Sampling accepts
-   draft `x` with probability `min(1, p(x)/q(x))` and, on rejection, samples
-   from `normalize(max(0, p − q))`, which makes every emitted token distributed
-   exactly as a sample from the target. If all γ drafts survive, the extra row
-   gives a free bonus token.
-4. **Roll back.** The rejected drafts are dropped from the KV caches.
+Drafting strategies:
 
-A round therefore emits between 1 and γ+1 tokens for one target pass. The
-[Python README](python/README.md#how-the-loop-works) walks through the rule in
-more detail.
-
-The engine includes several drafters and verification schemes:
-
-- **Draft model:** a small model from the same family with its own KV cache.
-- **N-gram lookup** (prompt lookup decoding): copies the tokens that followed
-  the last match of the current suffix earlier in the context. No model and
-  almost free, and very effective when the output quotes the input.
+- **Draft model:** a smaller model from the same family.
+- **N-gram lookup:** copies what followed the last match of the current suffix
+  earlier in the context. No model, almost free.
 - **Combined:** n-gram drafts when there is a match, the draft model otherwise.
-- **Adaptive γ:** chooses the draft length each round from running estimates
-  of the acceptance rate and of the draft and target costs. An optional early
-  stop ends a round when the draft model is unsure of its own token.
-- **Token trees** (in the style of SpecInfer, Medusa and EAGLE): the draft
-  model keeps its second and third choices where it is unsure, and the target
-  scores the whole tree in one pass with tree attention.
+- **Adaptive γ:** sets the draft length each round from running acceptance and
+  cost estimates, with an optional early stop when the draft model is unsure.
+- **Token trees:** keep the draft's runner-up tokens where it is unsure and
+  verify the whole tree in one pass with tree attention.
 
-Underneath sit a Qwen2 forward pass (RMSNorm, RoPE, grouped-query attention,
-SwiGLU), a paged KV cache with block-level rollback, a memory-mapped
-safetensors loader, and a CUDA backend built on cuBLAS with hand-written
-kernels for everything else.
+Underneath: a Qwen2 forward pass (RMSNorm, RoPE, grouped-query attention,
+SwiGLU), a paged KV cache with rollback, a memory-mapped safetensors loader,
+and a CUDA backend built on cuBLAS with hand-written kernels for the rest.
 
 ## Quick start
 
