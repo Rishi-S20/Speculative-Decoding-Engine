@@ -10,11 +10,11 @@ import torch
 
 from specdec.speculative import greedy_generate, speculative_generate
 
-PROMPTS = [[1, 2, 3], [5], [10, 20, 30, 40, 50, 60, 7, 8]]
+PROMPT_IDS = [[1, 2, 3], [5], [10, 20, 30, 40, 50, 60, 7, 8]]
 
 
 @pytest.mark.parametrize("gamma", [1, 2, 4, 7])
-@pytest.mark.parametrize("prompt", PROMPTS)
+@pytest.mark.parametrize("prompt", PROMPT_IDS)
 def test_matches_own_greedy(draft_model, target_model, prompt, gamma):
     expected = greedy_generate(target_model, prompt, max_new_tokens=40)
     got, stats = speculative_generate(draft_model, target_model, prompt, 40, gamma=gamma)
@@ -22,7 +22,7 @@ def test_matches_own_greedy(draft_model, target_model, prompt, gamma):
     assert stats.drafted > 0
 
 
-@pytest.mark.parametrize("prompt", PROMPTS)
+@pytest.mark.parametrize("prompt", PROMPT_IDS)
 def test_matches_hf_generate(draft_model, target_model, prompt):
     """Also check against Hugging Face's own greedy `generate`."""
     ids = torch.tensor([prompt])
@@ -44,7 +44,7 @@ def test_identical_draft_accepts_everything(target_model):
     gamma = 4
     got, stats = speculative_generate(target_model, target_model, [1, 2, 3], 50, gamma=gamma)
     assert stats.accepted == stats.drafted
-    assert stats.accepted_per_round == [gamma] * 10
+    assert stats.accepted_per_round == [gamma] * (50 // (gamma + 1))
     assert got == greedy_generate(target_model, [1, 2, 3], 50)
 
 

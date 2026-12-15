@@ -28,15 +28,12 @@ def pick_device(requested: str | None = None) -> torch.device:
     return torch.device("cpu")
 
 
-def parse_dtype(name: str) -> torch.dtype:
-    return {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[name]
+DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
 
 
 def load_model(name: str, device: torch.device, dtype: torch.dtype = torch.float32):
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype)
-    model.to(device)
-    model.eval()  # inference only: turns off dropout etc.
-    return model
+    """Load a causal LM onto `device`, in eval mode (from_pretrained sets it)."""
+    return AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(device)
 
 
 def load_pair(device: torch.device, dtype: torch.dtype = torch.float32,
@@ -44,9 +41,10 @@ def load_pair(device: torch.device, dtype: torch.dtype = torch.float32,
     """Return (tokenizer, draft_model, target_model)."""
     tokenizer = AutoTokenizer.from_pretrained(target_name)
     draft_tok = AutoTokenizer.from_pretrained(draft_name)
-    # Pitfall from the plan: the two tokenizers must be identical, otherwise
-    # comparing draft and target token ids is meaningless.
-    assert tokenizer.get_vocab() == draft_tok.get_vocab(), "draft/target tokenizers differ"
+    # The two tokenizers must be identical, otherwise comparing draft and
+    # target token ids is meaningless.
+    if tokenizer.get_vocab() != draft_tok.get_vocab():
+        raise ValueError(f"{draft_name} and {target_name} have different tokenizers")
     draft = load_model(draft_name, device, dtype)
     target = load_model(target_name, device, dtype)
     return tokenizer, draft, target

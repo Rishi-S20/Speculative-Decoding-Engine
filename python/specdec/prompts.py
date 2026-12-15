@@ -1,8 +1,8 @@
 """A small, fixed prompt set for measuring acceptance rates by task type.
 
 These are hand-written prompts in the style of HumanEval (code), GSM8K (math)
-and MT-Bench (chat). Roadmap step 5 swaps them for the real benchmarks; for
-now a small fixed set keeps runs fast and comparable.
+and MT-Bench (chat), used by the Python scripts. The C++ benchmarks use real
+HumanEval/GSM8K/MT-Bench prompts instead (scripts/make_bench_prompts.py).
 """
 
 PROMPTS: dict[str, list[str]] = {

@@ -1,6 +1,6 @@
 """Speculative decoding, written by hand.
 
-The idea in one picture (from the plan):
+The idea in one picture:
 
     Draft model guesses γ tokens:   "The cat sat" -> [on] [the] [mat] [and]
     Target checks all in ONE pass:  [on] ✓ [the] ✓ [mat] ✓ [and] ✗ (wanted [.])
@@ -24,8 +24,8 @@ So every round emits between 1 and γ+1 tokens for one target pass. Normal
 decoding emits exactly 1.
 
 The two `verify_*` functions are pure (no models involved) so they can be
-unit-tested on tiny made-up distributions. The C++ engine will need the same
-two functions, so they are the most important thing to get right here.
+unit-tested on tiny made-up distributions. cpp/src/verify.cpp ports them to
+C++.
 """
 
 from __future__ import annotations
@@ -62,12 +62,12 @@ def verify_greedy(draft_tokens: list[int], target_logits: torch.Tensor) -> tuple
     return n, target_choice[n]
 
 
-def verify_sample(draft_tokens: list[int], q: torch.Tensor, p: torch.Tensor,
+def verify_sample(draft_tokens: list[int], q: torch.Tensor | None, p: torch.Tensor,
                   generator: torch.Generator) -> tuple[int, int]:
     """Rejection-sampling acceptance rule (Leviathan et al. 2023, Chen et al. 2023).
 
     draft_tokens: [γ] tokens, where draft_tokens[i] was sampled from q[i].
-    q:            [γ, vocab]   draft probabilities.
+    q:            [γ, vocab]   draft probabilities (unused, may be None, when γ = 0).
     p:            [γ+1, vocab] target probabilities (row γ = bonus slot).
 
     For each draft token x (left to right):
@@ -132,7 +132,7 @@ class CachedModel:
         return out.logits[0].float()
 
     def rollback(self, length: int) -> None:
-        """Forget cached tokens past `length` (roadmap step 4 does this in C++)."""
+        """Forget cached tokens past `length` (C++: CachedSequence::rollback)."""
         extra = self.cached_len - length
         if extra > 0:
             # A negative argument means "remove this many tokens from the end"
@@ -146,10 +146,13 @@ class CachedModel:
 
 @dataclass
 class SpecStats:
-    rounds: int = 0          # number of target forward passes (after prefill)
+    """Counters for one generation. Drafts accepted in the round that hits
+    end-of-sequence are counted even if they fall after the EOS token."""
+
+    rounds: int = 0          # target forward passes (the first also prefills the prompt)
     drafted: int = 0         # draft tokens proposed
     accepted: int = 0        # draft tokens accepted
-    accepted_per_round: list[int] = field(default_factory=list)
+    accepted_per_round: list[int] = field(default_factory=list)  # accepted drafts each round
 
     @property
     def acceptance_rate(self) -> float:
@@ -163,8 +166,8 @@ class SpecStats:
 
 
 def _probs(logits: torch.Tensor, temperature: float) -> torch.Tensor:
-    # Verification math runs on the CPU in float64: the tensors are tiny
-    # ([γ+1, vocab]) and this keeps results identical across CPU/MPS/CUDA.
+    """softmax(logits / T) on the CPU in float64, so the sampling maths is the
+    same on every device (the rows are small: [γ+1, vocab])."""
     return torch.softmax(logits.double().cpu() / temperature, dim=-1)
 
 
@@ -184,11 +187,12 @@ def speculative_generate(draft_model, target_model, prompt_ids: list[int], max_n
     gen = torch.Generator().manual_seed(seed)
     draft, target = CachedModel(draft_model), CachedModel(target_model)
     seq = list(prompt_ids)
+    prompt_len = len(seq)
     stats = SpecStats()
 
-    while len(seq) - len(prompt_ids) < max_new_tokens:
-        # Never draft past the token budget.
-        g = min(gamma, max_new_tokens - (len(seq) - len(prompt_ids)) - 1)
+    while (remaining := max_new_tokens - (len(seq) - prompt_len)) > 0:
+        # Never draft past the token budget: the round also emits one extra token.
+        g = min(gamma, remaining - 1)
 
         # 1. DRAFT: propose g tokens one at a time with the small model.
         drafts: list[int] = []
@@ -222,13 +226,11 @@ def speculative_generate(draft_model, target_model, prompt_ids: list[int], max_n
         stats.accepted_per_round.append(n_acc)
 
         # Stop at end-of-sequence (it may sit in the middle of the accepted run).
-        for j, t in enumerate(new_tokens):
-            if t in eos_ids:
-                new_tokens = new_tokens[: j + 1]
-                break
-        seq += new_tokens
-        if new_tokens[-1] in eos_ids:
+        eos_at = next((j for j, t in enumerate(new_tokens) if t in eos_ids), None)
+        if eos_at is not None:
+            seq += new_tokens[: eos_at + 1]
             break
+        seq += new_tokens
 
         # 4. ROLLBACK: the newest token has not been fed to either model yet,
         # so a correct cache covers exactly len(seq) - 1 tokens. Anything the
@@ -236,7 +238,7 @@ def speculative_generate(draft_model, target_model, prompt_ids: list[int], max_n
         target.rollback(len(seq) - 1)
         draft.rollback(len(seq) - 1)
 
-    return seq[len(prompt_ids):][:max_new_tokens], stats
+    return seq[prompt_len:], stats
 
 
 @torch.no_grad()

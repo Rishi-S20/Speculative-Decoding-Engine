@@ -23,23 +23,22 @@ def main():
     parser.add_argument("--gamma", type=int, default=4, help="draft tokens per round for our loop")
     args = parser.parse_args()
     device, tokenizer, draft, target, eos_ids = setup(args)
-    pad = target.generation_config.pad_token_id
     n = args.max_new_tokens
+    # setup() already put the EOS and pad ids in both generation configs.
+    gen_kwargs = dict(max_new_tokens=n, do_sample=False)
 
     # Warm-up: the first call on a device pays one-off setup costs.
     warm = encode_prompt(tokenizer, "Hello", device)
-    target.generate(warm, max_new_tokens=8, do_sample=False, pad_token_id=pad)
-    target.generate(warm, max_new_tokens=8, do_sample=False, pad_token_id=pad, assistant_model=draft)
+    target.generate(warm, max_new_tokens=8, do_sample=False)
+    target.generate(warm, max_new_tokens=8, do_sample=False, assistant_model=draft)
 
     rows = []
     for task, prompts in PROMPTS.items():
         for prompt in prompts[: args.prompts_per_task]:
             ids = encode_prompt(tokenizer, prompt, device)
             plen = ids.shape[1]
-            common = dict(max_new_tokens=n, do_sample=False, pad_token_id=pad)
-
-            base, t_base = timed(device, lambda: target.generate(ids, **common))
-            hf, t_hf = timed(device, lambda: target.generate(ids, assistant_model=draft, **common))
+            base, t_base = timed(device, lambda: target.generate(ids, **gen_kwargs))
+            hf, t_hf = timed(device, lambda: target.generate(ids, assistant_model=draft, **gen_kwargs))
             (ours, stats), t_ours = timed(device, lambda: speculative_generate(
                 draft, target, ids[0].tolist(), n, gamma=args.gamma, eos_ids=eos_ids))
 

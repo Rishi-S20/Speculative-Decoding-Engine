@@ -7,21 +7,21 @@ of speculative sampling: the output has EXACTLY the target's distribution,
 no matter how bad the draft is.
 """
 
-import itertools
-
 import pytest
 import torch
 
 from specdec.speculative import speculative_generate, verify_sample
 
-# Chi-square critical values at p = 0.001 (a correct implementation fails
-# about 1 time in 1000 runs). Indexed by degrees of freedom.
-CHI2_CRIT_001 = {5: 20.52, 7: 24.32, 15: 37.70, 24: 51.18, 35: 66.62}
+# Chi-square critical values at p = 0.001, by degrees of freedom: a correct
+# implementation fails for about 1 seed in 1000 (the seeds here are fixed, so
+# the tests are deterministic).
+CHI2_CRIT_001 = {5: 20.52, 35: 66.62}
 
 
 def chi_square(counts: torch.Tensor, probs: torch.Tensor) -> float:
     expected = probs * counts.sum()
     keep = expected > 0
+    assert counts[~keep].sum() == 0, "sampled a token the target gives probability 0"
     return float(((counts[keep] - expected[keep]) ** 2 / expected[keep]).sum())
 
 
@@ -68,35 +68,28 @@ def test_full_loop_matches_target_distribution(draft_model, target_model):
     has 36 cells and a few thousand samples are enough)."""
     vocab, temperature, prompt, trials = 6, 1.0, [1, 2, 3], 3000
 
-    class Masked(torch.nn.Module):
-        """Wrap a model so only the first `vocab` tokens can ever be chosen."""
+    def mask(_module, _inputs, logits):
+        """Forward hook on lm_head: only the first `vocab` tokens can be chosen."""
+        logits[..., vocab:] = float("-inf")
 
-        def __init__(self, inner):
-            super().__init__()
-            self.inner = inner
+    # The model fixtures are shared by the whole session: remove the hooks after.
+    hooks = [m.lm_head.register_forward_hook(mask) for m in (target_model, draft_model)]
+    try:
+        # Exact joint distribution, computed directly from the target.
+        with torch.no_grad():
+            first = target_model(input_ids=torch.tensor([prompt])).logits[0, -1].double()
+            p1 = torch.softmax(first, -1)[:vocab]
+            exact = torch.zeros(vocab, vocab, dtype=torch.float64)
+            for a in range(vocab):
+                logits = target_model(input_ids=torch.tensor([prompt + [a]])).logits[0, -1].double()
+                exact[a] = p1[a] * torch.softmax(logits, -1)[:vocab]
 
-        @property
-        def device(self):
-            return self.inner.device
-
-        def forward(self, **kw):
-            out = self.inner(**kw)
-            out.logits[..., vocab:] = float("-inf")
-            return out
-
-    target, draft = Masked(target_model), Masked(draft_model)
-
-    # Exact joint distribution, computed directly from the target.
-    with torch.no_grad():
-        p1 = torch.softmax(target(input_ids=torch.tensor([prompt])).logits[0, -1].double(), -1)[:vocab]
-        exact = torch.zeros(vocab, vocab, dtype=torch.float64)
-        for a in range(vocab):
-            logits = target(input_ids=torch.tensor([prompt + [a]])).logits[0, -1].double()
-            exact[a] = p1[a] * torch.softmax(logits, -1)[:vocab]
-
-    counts = torch.zeros(vocab, vocab, dtype=torch.float64)
-    for seed in range(trials):
-        out, _ = speculative_generate(draft, target, prompt, 2, gamma=2,
-                                      temperature=temperature, seed=seed)
-        counts[out[0], out[1]] += 1
+        counts = torch.zeros(vocab, vocab, dtype=torch.float64)
+        for seed in range(trials):
+            out, _ = speculative_generate(draft_model, target_model, prompt, 2, gamma=2,
+                                          temperature=temperature, seed=seed)
+            counts[out[0], out[1]] += 1
+    finally:
+        for hook in hooks:
+            hook.remove()
     assert chi_square(counts.flatten(), exact.flatten()) < CHI2_CRIT_001[35]
