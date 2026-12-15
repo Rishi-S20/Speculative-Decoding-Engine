@@ -1,7 +1,7 @@
 # C++ engine
 
 The inference engine: a Qwen2 forward pass on the CPU (float32, SIMD plus
-BLAS) and on NVIDIA GPUs (CUDA and cuBLAS, f32 or bf16 weights), a paged KV
+BLAS) and on NVIDIA GPUs (CUDA and cuBLAS; f32, f16 or bf16 weights), a paged KV
 cache, the speculative decoding loop with several drafters, and tree drafting.
 The Python code in [`../python`](../python) is the reference it is tested
 against. Benchmark results are in the [top-level README](../README.md#results).
@@ -107,18 +107,21 @@ the top-level README are in `bench/results_cpu_step{5,6,7}.{md,json}`.
 
 The CUDA backend (`src/cuda/cuda_model.cu`) has the same `Model` interface,
 tree attention included, so the speculative loop and tree drafting run on it
-unchanged. Its first run, on a Kaggle T4, passed every f32 test: logits
-match transformers to 1e-4 and greedy, speculative and tree output equal the
-reference. Speculative decoding reached 1.3 to 1.5x on code, edit and json
-(chain of 8 drafts) and lost on chat. The full results, and what changed
-because of them, are in
-[`bench/results_cuda_t4_first_run.md`](bench/results_cuda_t4_first_run.md).
+unchanged. On a Kaggle T4 it passes every f32 test (logits match
+transformers to 1e-4; greedy, speculative and tree output equal the
+reference), and with f16 weights speculative decoding runs 1.7 to 1.8x faster
+than plain f16 decoding on code, edits, JSON and math, and 1.4x on chat, where
+trees beat chains. Results:
+[`bench/results_cuda_t4.md`](bench/results_cuda_t4.md) (f16, with a per-pass
+profile by row count) and
+[`bench/results_cuda_t4_first_run.md`](bench/results_cuda_t4_first_run.md)
+(the first run, and what changed because of it).
 
 Which weight type to use:
 
 | GPU | Exactness tests | Faster, half the memory |
 |---|---|---|
-| T4, V100 (before Ampere) | `--dtype f32` | `--dtype f16` (tensor cores; bf16 has none here and is slow on multi-row passes) |
+| T4, V100 (before Ampere) | `--dtype f32` | `--dtype f16` (bf16 has no tensor cores here: passes over 2+ rows cost 5-6x a 1-row pass, so the tools warn) |
 | A100, A10, L4, RTX 30xx/40xx, H100 | `--dtype f32` | `--dtype bf16` or `f16` |
 
 ### One-shot run on Kaggle (free)
@@ -208,7 +211,8 @@ Notes:
   after a while, because near-ties between the top two logits can flip.
   Speculative greedy still equals plain greedy at the same dtype, apart from
   near-ties where a batched pass and a 1-row pass round differently (the
-  first T4 run saw this on 4 chat prompts and 1 edit prompt in bf16).
+  first T4 run saw this on 4 chat prompts and 1 edit prompt in bf16; the f16
+  run saw it on none).
 - Qwen2.5-7B pads its vocabulary to 152064 rows and the 0.5B to 151936. They
   share a tokenizer, and the verifier treats tokens the draft can't produce as
   q = 0.
@@ -231,8 +235,8 @@ Read in this order:
 | `src/ops_cpu.cpp` | The CPU kernels: `linear` (a threaded SIMD loop that reads each weight row once for up to 4 tokens, or BLAS for 16 rows or more), `rmsnorm`, `rope`, `swiglu`, causal and tree `attention`, `softmax`, `argmax`. |
 | `src/kv_cache.cpp` | The paged KV cache: block pool, block table, free list. |
 | `src/token_tree.cpp` | Tree bookkeeping shared by both backends: node positions, which cache rows each node attends to, path checks. |
-| `src/cuda/cuda_model.cu` | The same forward pass on the GPU: cuBLAS `GemmEx` for the matmuls (f32, or bf16 weights with f32 accumulation) and small kernels for the rest. |
-| `src/load.cpp` | `load_model(dir, "cpu" or "cuda", "f32" or "bf16")`. |
+| `src/cuda/cuda_model.cu` | The same forward pass on the GPU: cuBLAS `GemmEx` for the matmuls (f32, or f16/bf16 weights with f32 accumulation) and small kernels for the rest. |
+| `src/load.cpp` | `load_model(dir, "cpu" or "cuda", "f32", "f16" or "bf16")`. |
 | `src/speculative.cpp` | The speculative loop: draft, one target pass over γ+1 positions, accept or reject, roll back. |
 | `src/verify.cpp` | `verify_greedy` and `verify_sample`, ported from `python/specdec/speculative.py`. |
 | `src/drafter.cpp`, `src/ngram_drafter.cpp` | The `Drafter` interface, `ModelDrafter` (a small model with its own KV cache and optional early stop), `NgramDrafter` and `CombinedDrafter`. |

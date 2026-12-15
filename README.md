@@ -10,10 +10,10 @@ On a 4-core CPU, drafting with Qwen2.5-0.5B for Qwen2.5-1.5B generates code
 1.9× faster, code edits 1.7× faster and JSON tool calls 1.4–1.5× faster than
 plain decoding, with greedy output identical token for token. The CPU backend
 matches Hugging Face transformers to within 2e-4 on every logit. The CUDA
-backend implements the same interface, tree attention included. On its first
-GPU run (a free Kaggle T4) it passed every float32 exactness test and sped up
-code, edits and JSON by 1.3–1.5×
-([results](cpp/bench/results_cuda_t4_first_run.md)).
+backend implements the same interface, tree attention included. On a free
+Kaggle T4 with float16 weights, speculative decoding is 1.7–1.8× faster than
+plain decoding on code, edits, JSON and math, and 1.4× on chat, where token
+trees beat chains ([results](cpp/bench/results_cuda_t4.md)).
 
 ## How it works
 
@@ -143,11 +143,29 @@ Tokens per target pass for the same runs:
 
 Trees do raise the number of tokens per target pass, by as much as 40% on
 chat. On a CPU that doesn't pay off, because each extra row the target verifies
-costs real compute, and so does each extra draft-model row per level. On a GPU,
-a target pass over 10 or 30 rows should cost about the same as one over 5. The
-first T4 run didn't show that yet: trees still lost to an 8-draft chain there,
-most likely because of float32 compute limits on the T4 and host-side work per
-logit row. The second run measures both (see the roadmap below).
+costs real compute, and so does each extra draft-model row per level.
+
+### On a GPU
+
+On a T4 with float16 weights, a pass of the 1.5B target over 9 rows costs only
+1.28× a 1-row pass, so verifying more candidates is nearly free. Speedup over
+plain f16 decoding, same models and prompts
+([full results](cpp/bench/results_cuda_t4.md)):
+
+| Task | Plain decoding | Chain γ=4 | Chain γ=6 | Chain γ=8 | tree:4x2x2 | tree:4x3x3 |
+|---|---|---|---|---|---|---|
+| Chat | 51 tokens/s | 1.29× | 1.15× | 1.00× | **1.41×** | 1.40× |
+| Code | 55 tokens/s | 1.75× | 1.76× | **1.82×** | 1.61× | 1.51× |
+| Edit | 54 tokens/s | 1.78× | 1.80× | **1.83×** | 1.64× | 1.55× |
+| JSON | 55 tokens/s | 1.65× | **1.73×** | 1.65× | 1.54× | 1.44× |
+| Math | 53 tokens/s | 1.64× | 1.55× | 1.55× | **1.69×** | 1.62× |
+
+Trees win where the draft is wrong more often (chat, math): covering the draft's
+second choice is worth more than a longer chain. Where ~90% of drafts are
+accepted, a long chain is already close to ideal. In float32 the T4 runs out
+of compute after a few rows (9 rows cost 1.8× one row, 33 rows 3.4×), and
+chains win on every task. bfloat16 is no option on a T4: it has no bfloat16
+tensor cores, and any pass over more than one row costs 5–6× a 1-row pass.
 
 ### What the numbers say
 
@@ -214,18 +232,15 @@ on a GPU and a tour of the code.
 | Step | Status |
 |---|---|
 | 1. Python reference: accept/reject rule by hand, acceptance rates by task | Done |
-| 2. Qwen2 forward pass in C++ (CPU, plus a CUDA backend) | Done; CUDA verified on a T4 (f32), f16 added for pre-Ampere GPUs |
+| 2. Qwen2 forward pass in C++ (CPU, plus a CUDA backend) | Done; CUDA verified on a T4 in f32 and f16 |
 | 3. Speculative loop, greedy and rejection sampling | Done |
 | 4. Paged KV cache with rollback | Done |
 | 5. N-gram drafter and benchmarks by task | Done |
 | 6. Adaptive γ and draft early stop | Done |
-| 7. Tree drafting with tree attention | Done; exact on CPU and GPU, not yet faster than chains |
+| 7. Tree drafting with tree attention | Done; exact on CPU and GPU, beats chains on chat and math on a T4 (f16) |
 
 Next:
 
-- Second GPU run (`cpp/scripts/kaggle_gpu.sh`, free on Kaggle): f16 weights,
-  the faster host argmax/log-softmax, and a per-pass profile by row count, to
-  see whether trees can win on a GPU.
 - A 7B target in bf16, which needs a GPU with at least 24 GB.
 - Profiling with Nsight and fusing the small per-layer kernels.
 - Batching several sequences over the paged KV cache.
