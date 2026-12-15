@@ -2,19 +2,34 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace specdec {
 
+namespace {
+double max_logit(std::span<const float> logits) {
+  double m = -std::numeric_limits<double>::infinity();
+  for (float x : logits) m = std::max(m, static_cast<double>(x));
+  return m;
+}
+}  // namespace
+
 std::vector<double> probs_from_logits(std::span<const float> logits, double temperature) {
   if (!(temperature > 0)) throw std::invalid_argument("probs_from_logits: temperature must be > 0");
   std::vector<double> p(logits.size());
-  double m = -INFINITY;
-  for (float x : logits) m = std::max(m, static_cast<double>(x));
+  const double m = max_logit(logits);
   double z = 0;
   for (size_t i = 0; i < p.size(); ++i) z += (p[i] = std::exp((logits[i] - m) / temperature));
   for (double& v : p) v /= z;
   return p;
+}
+
+double softmax_prob(std::span<const float> logits, int index) {
+  const double m = max_logit(logits);
+  double z = 0;
+  for (float x : logits) z += std::exp(x - m);
+  return std::exp(logits[index] - m) / z;
 }
 
 int sample_index(std::span<const double> weights, Rng& rng) {
