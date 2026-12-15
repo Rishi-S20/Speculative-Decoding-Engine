@@ -1,8 +1,8 @@
 // Speculative decoding from token ids, compared against plain decoding.
 //
-//   specdec_speculative --draft ~/models/Qwen2.5-0.5B-Instruct \
-//                       --target ~/models/Qwen2.5-1.5B-Instruct \
-//                       --ids "$(python python/scripts/tokenize_prompt.py 'Write a quicksort in C')" \
+//   specdec_speculative --draft ~/models/Qwen2.5-0.5B-Instruct
+//                       --target ~/models/Qwen2.5-1.5B-Instruct
+//                       --ids "$(python python/scripts/tokenize_prompt.py 'Write a quicksort in C')"
 //                       --gamma 4 --max-new 128 [--temperature 0.8] [--seed 1] [--baseline]
 //
 // Prints the generated ids on stdout and statistics on stderr. --baseline

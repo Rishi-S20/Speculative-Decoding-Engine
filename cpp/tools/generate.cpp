@@ -1,6 +1,6 @@
 // Greedy generation from token ids, with timing.
 //
-//   specdec_generate --model ~/models/Qwen2.5-1.5B-Instruct \
+//   specdec_generate --model ~/models/Qwen2.5-1.5B-Instruct
 //                    --ids 785,6722,315,9625,374 --max-new 32
 //
 // There is no tokenizer in C++: get ids with

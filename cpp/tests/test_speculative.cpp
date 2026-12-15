@@ -1,11 +1,10 @@
-// Step 3: the acceptance rules and the full speculative loop on tiny random
+// The acceptance rules and the full speculative loop on tiny random
 // models. The real-model check (output equals transformers, same accepted
 // counts as Python) is in test_reference.cpp.
 #include <gtest/gtest.h>
 
 #include <cmath>
 #include <iostream>
-#include <map>
 
 #include "specdec/cached_sequence.h"
 #include "specdec/drafter.h"
@@ -52,13 +51,6 @@ void expect_fits(const std::vector<double>& counts, const std::vector<double>& p
   int dof = 0;
   double stat = chi_square(counts, probs, &dof);
   EXPECT_LT(stat, dof + 4.5 * std::sqrt(2.0 * dof) + 10) << "chi-square " << stat << " with " << dof << " dof";
-}
-
-std::vector<double> normalise(std::vector<double> v) {
-  double s = 0;
-  for (double x : v) s += x;
-  for (double& x : v) x /= s;
-  return v;
 }
 
 Logits logits_from(std::vector<std::vector<float>> rows) {
@@ -184,8 +176,12 @@ TEST(Speculative, GreedyEqualsPlainGreedy) {
       auto got = speculative_generate(drafter, *target, prompt, cfg, &st);
       EXPECT_EQ(got, want) << "draft seed " << draft_seed << " gamma " << gamma;
       EXPECT_EQ(st.generated, 40);
-      if (draft_seed == 10 && gamma > 0) EXPECT_EQ(st.acceptance_rate(), 1.0);
-      if (draft_seed == 11 && gamma > 0) EXPECT_LT(st.acceptance_rate(), 1.0);
+      if (draft_seed == 10 && gamma > 0) {
+        EXPECT_EQ(st.acceptance_rate(), 1.0);
+      }
+      if (draft_seed == 11 && gamma > 0) {
+        EXPECT_LT(st.acceptance_rate(), 1.0);
+      }
     }
   }
 }

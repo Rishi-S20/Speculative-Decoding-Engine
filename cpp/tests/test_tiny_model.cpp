@@ -4,7 +4,6 @@
 // dropped tokens.
 #include <gtest/gtest.h>
 
-#include <random>
 
 #include "specdec/cpu_model.h"
 #include "tiny_model.h"

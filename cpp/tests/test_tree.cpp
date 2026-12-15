@@ -1,4 +1,4 @@
-// Step 7: tree attention. Every node of a token tree, fed in one pass, must
+// Tree attention. Every node of a token tree, fed in one pass, must
 // get the logits a fresh model gives for the path from the root to it.
 #include <gtest/gtest.h>
 
@@ -174,7 +174,6 @@ TEST(TreeSpeculative, GreedyEqualsPlainGreedy) {
       SpecStats st;
       auto got = tree_speculative_generate(drafter, *target, prompt, 40, {}, &st);
       EXPECT_EQ(got, want) << "seed " << draft_seed << " shape " << shape.depth << "/" << shape.width << "/" << shape.branch;
-      if (draft_seed == 10) EXPECT_EQ(st.accepted, st.rounds * 0 + st.accepted);  // sanity
     }
   }
 }

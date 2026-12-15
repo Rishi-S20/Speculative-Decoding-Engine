@@ -1,4 +1,4 @@
-// Choosing γ, the number of tokens to draft per round (roadmap step 6).
+// Choosing γ, the number of tokens to draft per round.
 //
 // The best γ depends on how often drafts are accepted (α) and on how much a
 // draft token costs compared with a target pass, and both change with the
