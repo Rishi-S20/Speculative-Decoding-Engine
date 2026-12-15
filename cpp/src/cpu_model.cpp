@@ -82,6 +82,7 @@ void CpuModel::truncate_cache(int len) {
   // Frees whole blocks past `len`; rows left in the last kept block are
   // overwritten by the next forward().
   kv_.truncate(len);
+  tree_base_ = -1;
 }
 
 Logits CpuModel::forward(std::span<const int32_t> tokens, int num_logits) {
@@ -90,6 +91,73 @@ Logits CpuModel::forward(std::span<const int32_t> tokens, int num_logits) {
 
 Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
                                             std::vector<std::vector<float>>* hidden_states) {
+  if (tree_base_ >= 0 && kv_.length() > tree_base_)
+    throw std::runtime_error("CpuModel::forward: a token tree is open; call keep_tree_path() or truncate_cache() first");
+  tree_base_ = -1;
+  return run(tokens, nullptr, num_logits, hidden_states);
+}
+
+void CpuModel::begin_tree() {
+  tree_base_ = kv_.length();
+  tree_parents_.clear();
+  tree_depth_.clear();
+}
+
+Logits CpuModel::forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) {
+  if (tree_base_ < 0) begin_tree();
+  const int n = static_cast<int>(tokens.size());
+  const int m = static_cast<int>(tree_parents_.size());  // nodes already in the tree
+  if (static_cast<int>(parents.size()) != n)
+    throw std::invalid_argument("CpuModel::forward_tree: need one parent per token");
+  for (int i = 0; i < n; ++i)
+    if (parents[i] < -1 || parents[i] >= m + i)
+      throw std::invalid_argument("CpuModel::forward_tree: parent of node " + std::to_string(m + i) +
+                                  " must be -1 or an earlier node");
+  TreeInput t;
+  t.base = tree_base_;
+  t.offsets.push_back(0);
+  std::vector<int> parents_all = tree_parents_, depth_all = tree_depth_;
+  for (int i = 0; i < n; ++i) {
+    const int node = m + i, p = parents[i];
+    parents_all.push_back(p);
+    depth_all.push_back(p < 0 ? 0 : depth_all[p] + 1);
+    t.positions.push_back(tree_base_ + depth_all[node]);
+    // Ancestors and self, as cache rows, in ascending order.
+    std::vector<int> chain;
+    for (int a = node; a >= 0; a = parents_all[a]) chain.push_back(tree_base_ + a);
+    t.rows.insert(t.rows.end(), chain.rbegin(), chain.rend());
+    t.offsets.push_back(static_cast<int>(t.rows.size()));
+  }
+  Logits out = run(tokens, &t, -1, nullptr);
+  tree_parents_ = std::move(parents_all);
+  tree_depth_ = std::move(depth_all);
+  return out;
+}
+
+void CpuModel::keep_tree_path(std::span<const int> path) {
+  if (tree_base_ < 0) throw std::runtime_error("CpuModel::keep_tree_path: no open tree");
+  const int nodes = static_cast<int>(tree_parents_.size());
+  for (size_t d = 0; d < path.size(); ++d)
+    if (path[d] < 0 || path[d] >= nodes || tree_parents_[path[d]] != (d == 0 ? -1 : path[d - 1]))
+      throw std::invalid_argument("CpuModel::keep_tree_path: not a root-to-node path of the open tree");
+  const int KV = cfg_.kv_dim();
+  for (size_t d = 0; d < path.size(); ++d) {
+    // A node's index is at least its depth, so src >= dst and moving rows in
+    // path order never overwrites one still needed. Keys were rotated for
+    // position base + depth, which is exactly the row they move to.
+    const int src = tree_base_ + path[d], dst = tree_base_ + static_cast<int>(d);
+    if (src == dst) continue;
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+      std::memmove(kv_.k_row(l, dst), kv_.k_row(l, src), KV * sizeof(float));
+      std::memmove(kv_.v_row(l, dst), kv_.v_row(l, src), KV * sizeof(float));
+    }
+  }
+  kv_.truncate(tree_base_ + static_cast<int>(path.size()));
+  tree_base_ = -1;
+}
+
+Logits CpuModel::run(std::span<const int32_t> tokens, const TreeInput* tree, int num_logits,
+                     std::vector<std::vector<float>>* hidden_states) {
   const int n = static_cast<int>(tokens.size());
   if (n == 0) throw std::runtime_error("CpuModel::forward: no tokens");
   if (num_logits < 0 || num_logits > n) num_logits = n;
@@ -97,12 +165,14 @@ Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int
   const int H = cfg_.hidden_size, I = cfg_.intermediate_size, V = cfg_.vocab_size;
   const int Q = cfg_.q_dim(), KV = cfg_.kv_dim(), QKV = Q + 2 * KV;
   const int past = kv_.length();
-  if (past + n > cfg_.max_position_embeddings)
+  if (past + n > cfg_.max_position_embeddings)  // (tree depth <= n, so this also bounds trees)
     throw std::runtime_error("CpuModel: sequence of " + std::to_string(past + n) +
                              " tokens exceeds max_position_embeddings");
 
   std::vector<int> positions(n);
-  for (int i = 0; i < n; ++i) positions[i] = past + i;
+  if (tree) positions = tree->positions;  // tree nodes sit at base + depth
+  else
+    for (int i = 0; i < n; ++i) positions[i] = past + i;
 
   // Residual stream x [n, H] starts as the token embeddings.
   std::vector<float> x(static_cast<size_t>(n) * H);
@@ -148,8 +218,12 @@ Logits CpuModel::forward_with_hidden_states(std::span<const int32_t> tokens, int
     }
     ops::rope(q.data(), n, cfg_.num_heads, cfg_.head_dim, positions.data(), cfg_.rope_theta);
 
-    ops::attention(q.data(), kv_.view(l), n, past, cfg_.num_heads, cfg_.num_kv_heads,
-                   cfg_.head_dim, att.data());
+    if (tree)
+      ops::attention_tree(q.data(), kv_.view(l), n, tree->base, tree->offsets.data(),
+                          tree->rows.data(), cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, att.data());
+    else
+      ops::attention(q.data(), kv_.view(l), n, past, cfg_.num_heads, cfg_.num_kv_heads,
+                     cfg_.head_dim, att.data());
     ops::linear(att.data(), n, Q, L.wo.data(), nullptr, H, proj.data());
     ops::add_inplace(x.data(), proj.data(), static_cast<int64_t>(n) * H);
 

@@ -22,6 +22,7 @@
 #include "specdec/ops.h"
 #include "specdec/safetensors.h"
 #include "specdec/speculative.h"
+#include "specdec/tree_speculative.h"
 
 using namespace specdec;
 namespace fs = std::filesystem;
@@ -209,5 +210,29 @@ TEST(ReferenceSpeculative, GreedyMatchesPythonRoundByRound) {
     std::cout << "  " << task << ": alpha " << st.acceptance_rate() << " (python "
               << py.at("acceptance_rate").as_number() << "), " << st.tokens_per_round()
               << " tokens/round, " << st.tokens_per_second() << " tokens/s\n";
+  }
+}
+
+// Step 7: tree drafting with the real models must still reproduce the
+// target's greedy output exactly, and should accept at least as many tokens
+// per round as a plain chain of the same depth.
+TEST(ReferenceSpeculative, TreeGreedyMatchesTargetGreedy) {
+  if (!fs::exists(kRef + "/reference.json")) GTEST_SKIP() << "no reference data";
+  CpuModel* draft = get_model("draft");
+  CpuModel* target = get_model("target");
+  if (!draft || !target) GTEST_SKIP() << "models not found under " << models_dir();
+  auto doc = json::parse_file(kRef + "/reference.json");
+  for (const auto& p : doc.at("prompts").as_array()) {
+    auto ids = to_i32(p.at("prompt_ids").as_int_vector());
+    auto want = to_i32(p.at("target_greedy").as_int_vector());
+    draft->reset();
+    target->reset();
+    TreeDrafter drafter(*draft, TreeShape{4, 3, 2});
+    SpecStats st;
+    auto got = tree_speculative_generate(drafter, *target, ids, static_cast<int>(want.size()), {}, &st);
+    const std::string task = p.at("task").as_string();
+    EXPECT_EQ(got, want) << task;
+    std::cout << "  tree " << task << ": " << st.tokens_per_round() << " tokens/round, "
+              << st.tokens_per_second() << " tokens/s\n";
   }
 }

@@ -49,6 +49,12 @@ void attention(const float* q, const float* k_cache, const float* v_cache, int n
 void attention(const float* q, const KvView& kv, int n, int past, int num_heads, int num_kv_heads,
                int head_dim, float* out);
 
+// Tree attention (step 7): new token i sees every cache row < base, plus
+// the rows extra_rows[extra_offsets[i] .. extra_offsets[i+1]) (its ancestors
+// in the draft tree and itself, ascending).
+void attention_tree(const float* q, const KvView& kv, int n, int base, const int* extra_offsets,
+                    const int* extra_rows, int num_heads, int num_kv_heads, int head_dim, float* out);
+
 // x[i] += y[i]
 void add_inplace(float* x, const float* y, int64_t n);
 

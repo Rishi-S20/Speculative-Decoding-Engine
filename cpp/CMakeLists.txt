@@ -33,6 +33,7 @@ add_library(specdec
   src/kv_cache.cpp
   src/ngram_drafter.cpp
   src/gamma_policy.cpp
+  src/tree_speculative.cpp
 )
 target_include_directories(specdec PUBLIC include)
 target_compile_options(specdec PRIVATE
@@ -126,6 +127,7 @@ if(SPECDEC_BUILD_TESTS)
     tests/test_kv_cache.cpp
     tests/test_ngram.cpp
     tests/test_gamma.cpp
+    tests/test_tree.cpp
     tests/test_reference.cpp
     tests/test_cuda.cpp
   )

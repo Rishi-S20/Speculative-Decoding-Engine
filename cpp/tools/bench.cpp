@@ -4,7 +4,8 @@
 //                 --target ~/models/Qwen2.5-1.5B-Instruct \
 //                 --prompts bench/prompts.json --max-new 128 \
 //                 --configs baseline,model:2,model:4,model:8,ngram:4,ngram:8,combined:4 \
-//                           (also: adaptive, stop:8, adaptive-stop: step 6) \
+//                           (also: adaptive, stop:8, adaptive-stop: step 6; \
+//                            tree:5x2x2 = depth x width x branch: step 7) \
 //                 --out bench/results_cpu.json [--device cuda --dtype bf16] [--tasks code,json]
 //
 // Every config runs greedily on every prompt. Greedy speculative output must
@@ -28,6 +29,7 @@
 #include "specdec/load.h"
 #include "specdec/ngram_drafter.h"
 #include "specdec/speculative.h"
+#include "specdec/tree_speculative.h"
 
 using namespace specdec;
 
@@ -36,10 +38,16 @@ namespace {
 struct Config {
   // baseline | model | ngram | combined | adaptive (model drafter, adaptive γ)
   // | stop (model drafter that stops below 0.4 confidence, max γ given)
-  // | adaptive-stop (both)
+  // | adaptive-stop (both) | tree (tree:DxWxB, depth x width x branch; step 7)
   std::string kind;
   int gamma = 0;
-  std::string name() const { return gamma == 0 ? kind : kind + ":" + std::to_string(gamma); }
+  TreeShape tree;
+  std::string name() const {
+    if (kind == "tree")
+      return "tree:" + std::to_string(tree.depth) + "x" + std::to_string(tree.width) + "x" +
+             std::to_string(tree.branch);
+    return gamma == 0 ? kind : kind + ":" + std::to_string(gamma);
+  }
 };
 
 struct Run {
@@ -98,9 +106,17 @@ int main(int argc, char** argv) {
   bool need_draft = false;
   for (const auto& c : split(configs_arg, ',')) {
     auto parts = split(c, ':');
-    Config cfg{parts[0], parts.size() > 1 ? std::stoi(parts[1]) : 0};
+    Config cfg;
+    cfg.kind = parts[0];
+    if (cfg.kind == "tree") {
+      auto dims = split(parts.size() > 1 ? parts[1] : "5x2x2", 'x');
+      if (dims.size() != 3) usage();
+      cfg.tree = TreeShape{std::stoi(dims[0]), std::stoi(dims[1]), std::stoi(dims[2])};
+    } else if (parts.size() > 1) {
+      cfg.gamma = std::stoi(parts[1]);
+    }
     static const std::vector<std::string> kinds = {"baseline", "model", "ngram", "combined",
-                                                   "adaptive", "stop", "adaptive-stop"};
+                                                   "adaptive", "stop", "adaptive-stop", "tree"};
     if (std::find(kinds.begin(), kinds.end(), cfg.kind) == kinds.end()) usage();
     if (cfg.kind != "baseline" && cfg.kind != "ngram") need_draft = true;
     configs.push_back(cfg);
@@ -135,6 +151,15 @@ int main(int argc, char** argv) {
           double t0 = now();
           if (c.kind == "baseline") {
             out = greedy_generate(*target, prompt, max_new, eos);
+          } else if (c.kind == "tree") {
+            TreeDrafter td(*draft, c.tree);
+            SpecStats st;
+            out = tree_speculative_generate(td, *target, prompt, max_new, eos, &st);
+            r.rounds = st.rounds;
+            r.drafted = st.drafted;
+            r.accepted = st.accepted;
+            r.draft_seconds = st.draft_seconds;
+            r.mean_gamma = st.rounds ? double(st.drafted) / st.rounds : 0;
           } else {
             SpecConfig sc;
             sc.gamma = c.gamma;
@@ -191,7 +216,7 @@ int main(int argc, char** argv) {
       a.mismatches += !r.matches_baseline;
       a.gamma_rounds += r.mean_gamma * r.rounds;
     }
-    std::cout << "\n| Task | Config | Tokens/s | Speedup | α | Tokens per target pass | Mean γ |\n|---|---|---|---|---|---|---|\n";
+    std::cout << "\n| Task | Config | Tokens/s | Speedup | α | Tokens per target pass | Mean γ (tree: nodes) |\n|---|---|---|---|---|---|---|\n";
     for (const auto& [task, by_cfg] : agg)
       for (const auto& c : configs) {
         auto it = by_cfg.find(c.name());

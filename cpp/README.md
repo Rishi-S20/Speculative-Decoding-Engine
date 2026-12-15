@@ -12,7 +12,7 @@ the reference it is checked against.
 | 4. KV cache rollback | ✅ paged KV cache on CPU (blocks freed on rollback), fuzz-tested at every block boundary; CUDA keeps a contiguous cache with the same rollback |
 | 5. N-gram drafter + benchmarks by task | ✅ see [Step 5 results](#step-5-results-which-drafter-wins-where) |
 | 6. Adaptive γ + draft early stop | ✅ see [Step 6 results](#step-6-results-adaptive-γ) |
-| 7. Advanced | ⏳ |
+| 7. Advanced: tree drafting | ✅ see [Step 7 results](#step-7-results-tree-drafting) |
 
 ## Build and test (Mac or Linux)
 
@@ -162,6 +162,56 @@ where the best γ varies more: a GPU, where drafts are relatively cheaper and
 larger γ pays off on easy text, or long answers that switch between
 boilerplate and free text.
 
+### Step 7 results: tree drafting
+
+A chain of γ drafts is lost at its first wrong guess. A **token tree**
+hedges. At each level the draft model offers its top `branch` next tokens
+for every frontier node, and the `width` most likely of them (by cumulative
+draft probability) join the tree. The target then scores **every node in
+one forward pass**. Each node sits at position `base + depth` and attends
+only to the cached sequence and its own ancestors (tree attention,
+`attention_tree` in `ops_cpu.cpp`). We keep the longest root-to-leaf path
+that matches the target's own greedy choices, plus the target's next token.
+`keep_tree_path` then compacts that path's K/V rows in the cache and drops
+the rest. This is the SpecInfer / Medusa / EAGLE idea, with the draft model
+as the tree builder.
+
+`tree:DxWxB` in `specdec_bench` means depth D, width W, branch B. So
+`tree:4x1x1` is a chain of 4 that runs through the tree code path, and
+`tree:4x2x2` keeps 2 nodes per level. Same benchmark as steps 5 and 6
+(greedy, 128 tokens, 4 prompts per task, 4-core CPU, 0.5B → 1.5B). All 120
+outputs equal plain greedy. Full table: `bench/results_cpu_step7.md`.
+
+| Task | Chain γ=4 | tree:4x1x1 | tree:4x2x2 | tree:6x2x2 | tree:4x3x3 |
+|---|---|---|---|---|---|
+| Speedup on CPU |  |  |  |  |  |
+| Chat | **1.07×** | 1.04× | 0.97× | 0.82× | 0.89× |
+| Code | **1.58×** | 1.50× | 1.22× | 1.16× | 1.03× |
+| Edit | **1.48×** | 1.42× | 1.20× | 1.19× | 1.05× |
+| JSON | **1.51×** | 1.40× | 1.19× | 1.13× | 1.02× |
+| Math | **1.41×** | 1.35× | 1.23× | 1.09× | 1.04× |
+| Tokens per target pass |  |  |  |  |  |
+| Chat | 2.98 | 2.99 | 3.65 | **4.18** | 3.92 |
+| Code | 4.73 | 4.78 | 4.92 | **6.75** | 4.94 |
+| Math | 4.00 | 4.05 | 4.64 | **5.84** | 4.77 |
+
+The trees do what they should: each target pass yields more tokens. On chat,
+where the draft model is often unsure, a 4-deep tree with 2 nodes per level
+gets 3.65 tokens per pass against 2.98 for the chain. **On this CPU that
+doesn't pay**, because the extra nodes aren't free here. The CPU matmul reads
+each weight row once for up to 4 tokens. So a chain of 4 (5 target rows)
+costs about 2 weight sweeps, while an 8-node tree (9 rows) costs about 3. The
+draft model also runs `width` rows per level instead of 1. The tree path
+itself costs little: `tree:4x1x1` is within about 5% of the plain chain, and
+some of that gap is run-to-run noise.
+
+The GPU is where trees should win. Memory bandwidth bounds a decode step on
+a GPU, so a target pass over 10 or 30 rows costs about the same as over 5.
+In that regime, tokens per target pass is close to the speedup, before the
+draft model's cost is subtracted. This is the main thing to measure on the
+GPU. The CUDA backend doesn't have tree attention yet (`supports_tree()` is
+false there), so that's the next piece of GPU work.
+
 ### Generating text
 
 There is no tokenizer in C++ yet, so ids go in and out through a small Python
@@ -260,6 +310,7 @@ Read in this order:
 | `src/verify.cpp` | `verify_greedy` and `verify_sample`, ported from `python/specdec/speculative.py`. |
 | `src/drafter.cpp` | The `Drafter` interface and `ModelDrafter` (a small model with its own KV cache). The n-gram drafter (step 5) will be a second implementation. |
 | `src/cached_sequence.cpp` | Keeps a model's KV cache in step with the sequence: keeps the common prefix, truncates rejected drafts, feeds only new tokens. |
+| `src/tree_speculative.cpp` | Step 7: `TreeDrafter` (builds a token tree with the draft model), `verify_tree_greedy`, and the tree speculative loop. The CPU model's tree support is `begin_tree` / `forward_tree` / `keep_tree_path` in `cpu_model.cpp`. |
 | `src/sampling.cpp` | Softmax with temperature (in double) and a seeded RNG that gives the same numbers on Mac and Linux. |
 | `tests/` | Unit tests (`test_ops`, `test_tiny_model` and `test_speculative` with random weights) and `test_reference.cpp`. |
 
