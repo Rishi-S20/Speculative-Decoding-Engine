@@ -5,9 +5,11 @@
 // plain C++ code can use it.
 //
 // Weights can live on the GPU as float32 (exact comparisons against the
-// Python reference; 1.5B needs ~6 GB) or bfloat16 (half the memory, needed
-// for a 7B target on a 24 GB card). Activations, the KV cache and all
-// reductions are float32 either way.
+// Python reference; 1.5B needs ~6 GB) or as 16-bit floats (half the memory,
+// needed for a 7B target on a 24 GB card): bfloat16 on Ampere and newer,
+// float16 on older cards (T4, V100), whose tensor cores have no bfloat16.
+// Activations, the KV cache and all reductions are float32 either way; only
+// the inputs of each matrix multiply are rounded to the weights' type.
 #pragma once
 
 #include <memory>
@@ -19,7 +21,7 @@
 
 namespace specdec {
 
-enum class WeightType { F32, BF16 };
+enum class WeightType { F32, BF16, F16 };
 
 class CudaModel : public Model {
  public:

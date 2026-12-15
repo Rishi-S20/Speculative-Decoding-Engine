@@ -125,6 +125,45 @@ TEST(Ops, SoftmaxAndArgmax) {
   EXPECT_EQ(ops::argmax(y), 1);  // first of the tied maxima, like torch
 }
 
+// The vectorised argmax must agree with the plain loop: first index of the
+// maximum, at every position relative to the 8-lane and 2048-value blocks.
+TEST(Ops, ArgmaxMatchesNaiveOnVocabSizedRows) {
+  auto naive = [](std::span<const float> x) {
+    int best = 0;
+    for (size_t i = 1; i < x.size(); ++i)
+      if (x[i] > x[best]) best = static_cast<int>(i);
+    return best;
+  };
+  for (size_t n : {1u, 7u, 8u, 9u, 2047u, 2048u, 2049u, 151936u}) {
+    auto x = randn(n, static_cast<uint32_t>(n));
+    EXPECT_EQ(ops::argmax(x), naive(x)) << "n " << n;
+    for (size_t at : {size_t(0), n / 2, n - 1}) {  // a planted maximum, then a tie after it
+      auto y = x;
+      y[at] = 100.f;
+      EXPECT_EQ(ops::argmax(y), static_cast<int>(at)) << "n " << n << " at " << at;
+      if (at + 1 < n) {
+        y[n - 1] = 100.f;
+        EXPECT_EQ(ops::argmax(y), static_cast<int>(at)) << "tie, n " << n << " at " << at;
+      }
+    }
+  }
+  std::vector<float> all_inf(10, -INFINITY);
+  EXPECT_EQ(ops::argmax(all_inf), 0);
+}
+
+TEST(Ops, LogSumExpMatchesDouble) {
+  for (size_t n : {1u, 9u, 2049u, 151936u}) {
+    for (float scale : {1.f, 10.f, 50.f}) {  // logits from flat to very peaked
+      auto x = randn(n, static_cast<uint32_t>(n) + 1);
+      for (float& v : x) v = v * scale + 7.f;
+      double m = -INFINITY, z = 0;
+      for (float v : x) m = std::max(m, double(v));
+      for (float v : x) z += std::exp(double(v) - m);
+      EXPECT_NEAR(ops::log_sum_exp(x), m + std::log(z), 1e-4) << "n " << n << " scale " << scale;
+    }
+  }
+}
+
 TEST(Ops, AttentionMatchesNaiveCausalGqa) {
   const int past = 3, n = 4, heads = 4, kv_heads = 2, d = 8, total = past + n;
   auto q = randn(n * heads * d, 7), k = randn(total * kv_heads * d, 8), v = randn(total * kv_heads * d, 9);

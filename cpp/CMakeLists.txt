@@ -103,7 +103,7 @@ if(SPECDEC_CUDA)
 endif()
 
 # ---------------------------------------------------------------- tools
-foreach(tool generate speculative bench)
+foreach(tool generate speculative bench profile)
   add_executable(specdec_${tool} tools/${tool}.cpp)
   target_link_libraries(specdec_${tool} PRIVATE specdec)
   specdec_warnings(specdec_${tool})

@@ -1,8 +1,6 @@
 #include "specdec/tree_speculative.h"
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 
@@ -33,11 +31,7 @@ std::vector<std::pair<double, int32_t>> top_k_logprobs(std::span<const float> lo
     best.insert(at, {x, static_cast<int32_t>(i)});
     if (static_cast<int>(best.size()) > k) best.pop_back();
   }
-  double m = -std::numeric_limits<double>::infinity();
-  for (float x : logits) m = std::max(m, double(x));
-  double z = 0;
-  for (float x : logits) z += std::exp(double(x) - m);
-  const double log_z = m + std::log(z);
+  const double log_z = ops::log_sum_exp(logits);
   std::vector<std::pair<double, int32_t>> out;
   for (const auto& [x, id] : best) out.emplace_back(double(x) - log_z, id);
   return out;

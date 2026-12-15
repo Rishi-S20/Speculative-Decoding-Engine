@@ -22,7 +22,7 @@ namespace {
 
 [[noreturn]] void usage() {
   std::cerr << "usage: specdec_generate --model DIR --ids 1,2,3 [--max-new N] [--no-eos]\n"
-               "                        [--device cpu|cuda] [--dtype f32|bf16]\n";
+               "                        [--device cpu|cuda] [--dtype f32|bf16|f16]\n";
   std::exit(2);
 }
 

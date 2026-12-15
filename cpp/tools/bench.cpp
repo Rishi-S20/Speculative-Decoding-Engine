@@ -63,7 +63,7 @@ struct Run {
 [[noreturn]] void usage() {
   std::cerr << "usage: specdec_bench --draft DIR --target DIR --prompts FILE [--max-new N]\n"
                "                     [--configs baseline,model:4,...] [--tasks a,b]\n"
-               "                     [--out FILE] [--device cpu|cuda] [--dtype f32|bf16]\n"
+               "                     [--out FILE] [--device cpu|cuda] [--dtype f32|bf16|f16]\n"
                "configs: baseline | model:N | ngram:N | combined:N | stop:N | adaptive\n"
                "         | adaptive-stop | tree:DxWxB\n";
   std::exit(2);

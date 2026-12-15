@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One GPU session, everything at once: build the CUDA backend, run every CUDA
-# correctness test, then benchmark chain vs tree drafting on the GPU.
+# correctness test, profile one forward pass by number of rows, then
+# benchmark chain vs tree drafting on the GPU.
 #
 # Made for a free Kaggle notebook (Settings: Accelerator "GPU T4 x2",
 # Internet on), but works on any Linux box with an NVIDIA GPU. In a notebook
@@ -19,10 +20,12 @@
 # Knobs (environment variables):
 #   OUT                 where results go
 #   SPECDEC_MODELS_DIR  where models are downloaded (default /tmp/models)
-#   DTYPES              weight types to benchmark (default "f32 bf16")
+#   DTYPES              weight types to benchmark (default "f32 f16" before
+#                       Ampere, as on the T4; "f32 bf16" from Ampere on)
 #   CONFIGS             specdec_bench configs (default: chains and trees below)
 #   MAX_NEW             tokens per benchmark prompt (default 128)
-#   SKIP_TESTS=1 / SKIP_BENCH=1   skip a stage
+#   PROFILE_ROWS        row counts for the per-pass profile (default 1,2,4,5,9,16,33)
+#   SKIP_TESTS=1 / SKIP_PROFILE=1 / SKIP_BENCH=1   skip a stage
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +34,6 @@ repo="$(dirname "$cpp")"
 if [[ -d /kaggle/working ]]; then default_out=/kaggle/working/gpu_results; else default_out="$repo/gpu_results"; fi
 OUT="${OUT:-$default_out}"
 export SPECDEC_MODELS_DIR="${SPECDEC_MODELS_DIR:-/tmp/models}"
-DTYPES="${DTYPES:-f32 bf16}"
 # model:G is a chain of G drafts; tree:DxWxB is depth x width x branch, and
 # tree:4x1x1 is a chain run through the tree code (its cost vs model:4 is the
 # tree machinery's overhead).
@@ -63,6 +65,10 @@ note "GPU: $gpu_name (compute capability $compute_cap), driver supports CUDA ${d
 if (( arch < 75 )); then
   note "Note: compute capability below 7.5 (e.g. Kaggle's P100): cuBLAS has no bf16 GEMM there, so bf16 tests skip and bf16 benchmarks fail. Pick GPU T4 x2 if you can."
 fi
+# 16-bit weights: bf16 has tensor cores only from Ampere (sm_80) on; before
+# that (T4, V100) f16 is the fast 16-bit type.
+if (( arch >= 80 )); then DTYPES="${DTYPES:-f32 bf16}"; else DTYPES="${DTYPES:-f32 f16}"; fi
+PROFILE_ROWS="${PROFILE_ROWS:-1,2,4,5,9,16,33}"
 
 # ---------------------------------------------------------------- toolchain
 log "Toolchain"
@@ -138,6 +144,23 @@ if [[ "${SKIP_TESTS:-0}" != 1 ]]; then
   fi
 fi
 
+# ---------------------------------------------------------------- profile
+if [[ "${SKIP_PROFILE:-0}" != 1 ]]; then
+  log "Profile: cost of one forward pass by number of rows"
+  # Rows 5 and 9 are the verification passes of model:4 and model:8; 9 and 33
+  # are the target passes of tree:4x2x2 and tree:8x4x4 (nodes + 1). All three
+  # weight types, so the table shows the bf16 slow path where there is one.
+  "$build/specdec_profile" --models "$draft,$target" --device cuda --dtypes f32,f16,bf16 \
+    --rows "$PROFILE_ROWS" > "$OUT/profile.md" 2> "$OUT/profile.log"
+  rc=$?
+  note ""
+  note "## Profile: one forward pass by number of rows"
+  note ""
+  note "Milliseconds per pass after a 256-token context; × first = multiple of a 1-token decode step. Flat is ideal (memory-bound); climbing means compute-bound or a slow kernel path."
+  note ""
+  if (( rc == 0 )); then cat "$OUT/profile.md" | tee -a "$summary"; else note "Failed: $(tail -1 "$OUT/profile.log")"; fi
+fi
+
 # ---------------------------------------------------------------- benchmarks
 if [[ "${SKIP_BENCH:-0}" != 1 ]]; then
   note ""
@@ -157,7 +180,7 @@ if [[ "${SKIP_BENCH:-0}" != 1 ]]; then
       cat "$OUT/bench_cuda_$dtype.md" | sed '/^$/d' >> "$summary"
       cat "$OUT/bench_cuda_$dtype.md"
       grep -q 'OUTPUT DIFFERS' "$OUT/bench_cuda_$dtype.log" && \
-        note "" && note "Some runs differ from the baseline output (see bench_cuda_$dtype.log). In f32 that is a bug; in bf16 it can be a near-tie."
+        note "" && note "Some runs differ from the baseline output (see bench_cuda_$dtype.log). In f32 that is a bug; in 16-bit it can be a near-tie."
     else
       note "Failed: $(tail -1 "$OUT/bench_cuda_$dtype.log")"
     fi

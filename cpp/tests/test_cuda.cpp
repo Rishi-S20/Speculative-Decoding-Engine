@@ -5,6 +5,9 @@
 
 #ifdef SPECDEC_HAVE_CUDA
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -66,6 +69,28 @@ bool bf16_gemm_supported() {
     }
   }();
   return ok;
+}
+
+// The 16-bit weight types to test on this GPU (float16 works on all of them).
+std::vector<WeightType> half_types() {
+  if (bf16_gemm_supported()) return {WeightType::BF16, WeightType::F16};
+  return {WeightType::F16};
+}
+
+const char* type_name(WeightType t) { return t == WeightType::BF16 ? "bf16" : t == WeightType::F16 ? "f16" : "f32"; }
+
+// Tiny-model weights as CudaModel stores them in 16 bits: the matrices
+// (embedding, projections) rounded to `t` the same way upload() does; norms
+// and biases stay float32. A CPU model built from these differs from the GPU
+// only in the GPU also rounding each matmul's input activations.
+CpuModel::WeightFn rounded_weights(uint32_t seed, WeightType t) {
+  return [base = specdec::testing::tiny_weights(seed), t](const std::string& name, const std::vector<int64_t>& shape) {
+    std::vector<float> v = base(name, shape);
+    if (name.find("norm") != std::string::npos || name.find("bias") != std::string::npos) return v;
+    for (float& x : v)
+      x = t == WeightType::BF16 ? __bfloat162float(__float2bfloat16(x)) : __half2float(__float2half_rn(x));
+    return v;
+  };
 }
 
 }  // namespace
@@ -182,13 +207,35 @@ TEST_F(Cuda, TreeWithChunkedAttention) {
   EXPECT_LT(max_diff(a.data, b.data), 1e-4);
 }
 
-TEST_F(Cuda, Bf16WeightsAreClose) {
-  if (!bf16_gemm_supported()) GTEST_SKIP() << "no bf16 GEMM on this GPU";
-  auto f32 = tiny_cuda(0, WeightType::F32);
-  auto bf16 = tiny_cuda(0, WeightType::BF16);
-  Logits a = f32->forward(kSeq), b = bf16->forward(kSeq);
-  // bf16 keeps ~3 significant digits; this only guards against garbage.
-  EXPECT_LT(max_diff(a.data, b.data), 0.1);
+// 16-bit weights against a CPU model with the same rounded weights. What is
+// left is the rounding of activations before each matmul: up to ~0.09 in
+// bf16 on these random tiny models (measured with a CPU emulation of it), and
+// ~8x less in f16, which keeps 3 more mantissa bits. A conversion bug (wrong
+// type, byte order, scaling) would be off by whole logits (they reach ~5).
+// (The old check compared against unrounded f32 weights with a 0.1 bound,
+// which the weight rounding alone already uses up.)
+TEST_F(Cuda, HalfWeightsMatchRoundedCpu) {
+  for (WeightType t : half_types()) {
+    const double tol = t == WeightType::BF16 ? 0.15 : 0.03;
+    for (uint32_t seed : {0u, 1u, 2u}) {
+      CpuModel cpu(specdec::testing::tiny_config(), rounded_weights(seed, t));
+      auto gpu = tiny_cuda(seed, t);
+      Logits want = cpu.forward(kSeq), got = gpu->forward(kSeq);
+      const double d = max_diff(got.data, want.data);
+      EXPECT_LT(d, tol) << type_name(t) << " seed " << seed;
+      if (seed == 0) std::cout << "  " << type_name(t) << " vs CPU with rounded weights: max |diff| " << d << "\n";
+      // Feeding the tokens one at a time must give the same rows as the batch,
+      // up to float32 summation order: speculative decoding verifies drafts in
+      // batches, so if cuBLAS's 1-row and many-row paths rounded differently,
+      // greedy speculative output would drift from plain greedy.
+      gpu->reset();
+      double one_by_one = 0;
+      for (size_t i = 0; i < kSeq.size(); ++i)
+        one_by_one = std::max(one_by_one, max_diff(gpu->forward(std::span(&kSeq[i], 1)).row(0), got.row(int(i))));
+      EXPECT_LT(one_by_one, 2e-3) << type_name(t) << " seed " << seed;
+      if (seed == 0) std::cout << "  " << type_name(t) << " one token at a time vs batched: max |diff| " << one_by_one << "\n";
+    }
+  }
 }
 
 // Real models: logits against the Python reference, and greedy generation.
@@ -207,9 +254,6 @@ TEST_F(Cuda, QwenMatchesReference) {
     EXPECT_LT(d, 2e-3);
 
     auto doc = json::parse_file(ref_dir + "/reference.json");
-    int bf16_same = 0, total = 0;
-    const bool bf16 = bf16_gemm_supported();
-    auto mb = bf16 ? CudaModel::load(dir.string(), WeightType::BF16) : nullptr;
     for (const auto& p : doc.at("prompts").as_array()) {
       auto pid = p.at("prompt_ids").as_int_vector();
       std::vector<int32_t> prompt(pid.begin(), pid.end());
@@ -220,17 +264,29 @@ TEST_F(Cuda, QwenMatchesReference) {
       EXPECT_EQ(out, want) << role << " " << p.at("task").as_string();
       std::cout << "  [" << role << "] " << p.at("task").as_string() << ": " << st.decode_tokens_per_second()
                 << " tokens/s (f32)\n";
-      if (!bf16) continue;
-      auto outb = greedy_generate(*mb, prompt, static_cast<int>(want.size()));
-      // Count the matching prefix: bf16 rounding eventually changes the text.
-      size_t k = 0;
-      while (k < want.size() && outb[k] == want[k]) ++k;
-      bf16_same += static_cast<int>(k);
-      total += static_cast<int>(want.size());
     }
-    if (bf16)
-      std::cout << "  [" << role << "] bf16 greedy matches f32 for " << bf16_same << "/" << total
-                << " tokens (prefix per prompt)\n";
+
+    // 16-bit weights, one type at a time (the f32 model is still loaded):
+    // how long greedy output stays identical to f32's, and decode speed.
+    for (WeightType t : half_types()) {
+      auto mh = CudaModel::load(dir.string(), t);
+      int same = 0, total = 0;
+      double tps = 0;
+      for (const auto& p : doc.at("prompts").as_array()) {
+        auto pid = p.at("prompt_ids").as_int_vector();
+        std::vector<int32_t> prompt(pid.begin(), pid.end());
+        auto want64 = p.at(role == "draft" ? "draft_greedy" : "target_greedy").as_int_vector();
+        GenerateStats st;
+        auto out = greedy_generate(*mh, prompt, static_cast<int>(want64.size()), {}, &st);
+        size_t k = 0;  // matching prefix: rounding eventually changes the text
+        while (k < want64.size() && out[k] == want64[k]) ++k;
+        same += static_cast<int>(k);
+        total += static_cast<int>(want64.size());
+        tps += st.decode_tokens_per_second();
+      }
+      std::cout << "  [" << role << "] " << type_name(t) << " greedy matches f32 for " << same << "/" << total
+                << " tokens (prefix per prompt), " << tps / doc.at("prompts").size() << " tokens/s\n";
+    }
   }
 }
 
