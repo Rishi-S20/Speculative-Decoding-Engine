@@ -433,6 +433,12 @@ bool CudaModel::device_available() {
   return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
 }
 
+bool CudaModel::fast_bf16(int device) {
+  int major = 0;
+  CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  return major >= 8;
+}
+
 CudaModel::CudaModel(ModelConfig config, const CpuModel::WeightFn& w, WeightType wtype, int device)
     : impl_(std::make_unique<Impl>()) {
   Impl& m = *impl_;
