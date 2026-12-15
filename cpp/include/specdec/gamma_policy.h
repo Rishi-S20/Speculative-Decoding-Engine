@@ -28,17 +28,6 @@ class GammaPolicy {
   virtual void reset() = 0;
 };
 
-class FixedGamma : public GammaPolicy {
- public:
-  explicit FixedGamma(int gamma) : gamma_(gamma) {}
-  int next_gamma() override { return gamma_; }
-  void observe(int, int, double, double) override {}
-  void reset() override {}
-
- private:
-  int gamma_;
-};
-
 class AdaptiveGamma : public GammaPolicy {
  public:
   struct Options {
@@ -74,7 +63,6 @@ class AdaptiveGamma : public GammaPolicy {
   double t_draft_ = 0, t_target_ = 0;  // per draft token, per 1-token target pass
   bool have_draft_time_ = false, have_target_time_ = false;
   int rounds_ = 0;
-  int last_gamma_ = 0;
 };
 
 }  // namespace specdec

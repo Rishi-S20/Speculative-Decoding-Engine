@@ -45,7 +45,6 @@ class TreeDrafter {
   TreeDrafter(Model& draft, TreeShape shape);
   DraftTree propose(std::span<const int32_t> seq);
   void reset();
-  const TreeShape& shape() const { return shape_; }
 
  private:
   Model& m_;

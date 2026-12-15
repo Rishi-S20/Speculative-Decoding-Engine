@@ -45,7 +45,6 @@ class Value {
   // Object lookup. `at` throws if the key is missing; `find` returns nullptr.
   const Value& at(std::string_view key) const;
   const Value* find(std::string_view key) const;
-  bool contains(std::string_view key) const { return find(key) != nullptr; }
   // Array index.
   const Value& operator[](size_t i) const { return as_array().at(i); }
   size_t size() const;

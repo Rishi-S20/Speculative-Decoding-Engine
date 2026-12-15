@@ -73,7 +73,6 @@ class SafeTensorsDir {
   explicit SafeTensorsDir(const std::string& dir);
 
   bool contains(const std::string& name) const { return where_.count(name) != 0; }
-  const TensorInfo& info(const std::string& name) const;
   std::vector<float> to_float(const std::string& name,
                               const std::vector<int64_t>& expected_shape = {}) const;
 

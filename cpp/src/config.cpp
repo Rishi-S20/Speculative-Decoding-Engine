@@ -1,8 +1,6 @@
 #include "specdec/config.h"
 
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 
 #include "specdec/json.h"
@@ -48,12 +46,6 @@ ModelConfig from_value(const json::Value& j) {
 }
 
 }  // namespace
-
-ModelConfig ModelConfig::from_json_text(const std::string& text) {
-  ModelConfig c = from_value(json::parse(text));
-  c.validate();
-  return c;
-}
 
 ModelConfig ModelConfig::from_dir(const std::string& dir) {
   namespace fs = std::filesystem;

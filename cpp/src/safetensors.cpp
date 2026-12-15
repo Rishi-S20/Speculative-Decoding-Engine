@@ -282,10 +282,6 @@ const SafeTensors& SafeTensorsDir::file_for(const std::string& name) const {
   return files_[it->second];
 }
 
-const TensorInfo& SafeTensorsDir::info(const std::string& name) const {
-  return file_for(name).info(name);
-}
-
 std::vector<float> SafeTensorsDir::to_float(const std::string& name,
                                             const std::vector<int64_t>& expected_shape) const {
   return file_for(name).to_float(name, expected_shape);

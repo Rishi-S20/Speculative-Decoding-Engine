@@ -50,7 +50,6 @@ class CpuModel : public Model {
   Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) override;
   void keep_tree_path(std::span<const int> path) override;
 
-  size_t weight_bytes() const;
   const PagedKvCache& kv_cache() const { return kv_; }
   PagedKvCache& kv_cache() { return kv_; }
 

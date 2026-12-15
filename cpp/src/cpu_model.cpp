@@ -1,13 +1,12 @@
 #include "specdec/cpu_model.h"
 
-#include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
 #include "specdec/ops.h"
 #include "specdec/safetensors.h"
-#include "specdec/thread_pool.h"
 
 namespace specdec {
 
@@ -65,14 +64,6 @@ std::unique_ptr<CpuModel> CpuModel::load(const std::string& dir) {
       cfg, [&](const std::string& name, const std::vector<int64_t>& shape) {
         return st.to_float(name, shape);
       });
-}
-
-size_t CpuModel::weight_bytes() const {
-  size_t n = embed_.size() + norm_.size() + lm_head_.size();
-  for (const auto& L : layers_)
-    n += L.attn_norm.size() + L.wqkv.size() + L.bqkv.size() + L.wo.size() + L.mlp_norm.size() +
-         L.wgate_up.size() + L.wdown.size();
-  return n * sizeof(float);
 }
 
 void CpuModel::truncate_cache(int len) {

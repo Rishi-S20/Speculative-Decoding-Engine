@@ -40,7 +40,6 @@ class PagedKvCache {
   PagedKvCache(int num_layers, int kv_dim, int block_size = 16);
 
   int length() const { return length_; }
-  int block_size() const { return block_size_; }
 
   // Make room for positions [0, len) — allocating blocks as needed — and set
   // the length to len. Rows past the old length are uninitialised.

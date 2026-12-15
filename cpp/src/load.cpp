@@ -9,14 +9,6 @@
 
 namespace specdec {
 
-bool cuda_built() {
-#ifdef SPECDEC_HAVE_CUDA
-  return true;
-#else
-  return false;
-#endif
-}
-
 std::unique_ptr<Model> load_model(const std::string& dir, const std::string& device,
                                   const std::string& dtype) {
   if (device == "cpu") {
