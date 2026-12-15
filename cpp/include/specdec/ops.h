@@ -49,6 +49,12 @@ void attention(const float* q, const float* k_cache, const float* v_cache, int n
 void attention(const float* q, const KvView& kv, int n, int past, int num_heads, int num_kv_heads,
                int head_dim, float* out);
 
+// Tree attention (step 7): new token i sees every cached position < past,
+// and new token j (at cache row past + j) only if visible[i * n + j] != 0,
+// i.e. j is i itself or one of its ancestors in the draft tree.
+void attention_tree(const float* q, const KvView& kv, int n, int past, const uint8_t* visible,
+                    int num_heads, int num_kv_heads, int head_dim, float* out);
+
 // x[i] += y[i]
 void add_inplace(float* x, const float* y, int64_t n);
 
