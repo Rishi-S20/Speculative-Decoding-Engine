@@ -19,6 +19,8 @@ namespace specdec {
 class CachedSequence {
  public:
   explicit CachedSequence(Model& model) : model_(model) { model_.reset(); }
+  CachedSequence(const CachedSequence&) = delete;
+  CachedSequence& operator=(const CachedSequence&) = delete;
 
   // Run the model on the part of `seq` not already cached (at least the
   // last token is always re-fed, so there are logits to return) and return
@@ -29,6 +31,9 @@ class CachedSequence {
 
   // Drop cached tokens past `len` (no-op if fewer are cached).
   void rollback(int len);
+
+  // Empty the model's cache, even if something else fed the model since.
+  void reset();
 
   int cached_len() const { return static_cast<int>(cached_.size()); }
   Model& model() { return model_; }
