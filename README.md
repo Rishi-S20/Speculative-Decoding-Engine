@@ -10,8 +10,10 @@ On a 4-core CPU, drafting with Qwen2.5-0.5B for Qwen2.5-1.5B generates code
 1.9× faster, code edits 1.7× faster and JSON tool calls 1.4–1.5× faster than
 plain decoding, with greedy output identical token for token. The CPU backend
 matches Hugging Face transformers to within 2e-4 on every logit. The CUDA
-backend implements the same interface, tree attention included; it compiles in
-CI but has not been run on a GPU yet.
+backend implements the same interface, tree attention included. On its first
+GPU run (a free Kaggle T4) it passed every float32 exactness test and sped up
+code, edits and JSON by 1.3–1.5×
+([results](cpp/bench/results_cuda_t4_first_run.md)).
 
 ## How it works
 
@@ -142,8 +144,10 @@ Tokens per target pass for the same runs:
 Trees do raise the number of tokens per target pass, by as much as 40% on
 chat. On a CPU that doesn't pay off, because each extra row the target verifies
 costs real compute, and so does each extra draft-model row per level. On a GPU,
-a target pass over 10 or 30 rows costs about the same as one over 5, so this
-is the first thing to measure there.
+a target pass over 10 or 30 rows should cost about the same as one over 5. The
+first T4 run didn't show that yet: trees still lost to an 8-draft chain there,
+most likely because of float32 compute limits on the T4 and host-side work per
+logit row. The second run measures both (see the roadmap below).
 
 ### What the numbers say
 
@@ -210,17 +214,18 @@ on a GPU and a tour of the code.
 | Step | Status |
 |---|---|
 | 1. Python reference: accept/reject rule by hand, acceptance rates by task | Done |
-| 2. Qwen2 forward pass in C++ (CPU, plus a CUDA backend) | CPU done; CUDA written, not yet run on a GPU |
+| 2. Qwen2 forward pass in C++ (CPU, plus a CUDA backend) | Done; CUDA verified on a T4 (f32), f16 added for pre-Ampere GPUs |
 | 3. Speculative loop, greedy and rejection sampling | Done |
 | 4. Paged KV cache with rollback | Done |
 | 5. N-gram drafter and benchmarks by task | Done |
 | 6. Adaptive γ and draft early stop | Done |
-| 7. Tree drafting with tree attention | Done on CPU; CUDA written, not yet run |
+| 7. Tree drafting with tree attention | Done; exact on CPU and GPU, not yet faster than chains |
 
 Next:
 
-- First GPU run: the CUDA tests and the chain-versus-tree benchmark
-  (`cpp/scripts/kaggle_gpu.sh` runs everything on a free Kaggle GPU).
+- Second GPU run (`cpp/scripts/kaggle_gpu.sh`, free on Kaggle): f16 weights,
+  the faster host argmax/log-softmax, and a per-pass profile by row count, to
+  see whether trees can win on a GPU.
 - A 7B target in bf16, which needs a GPU with at least 24 GB.
 - Profiling with Nsight and fusing the small per-layer kernels.
 - Batching several sequences over the paged KV cache.

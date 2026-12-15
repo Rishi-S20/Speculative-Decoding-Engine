@@ -107,14 +107,27 @@ the top-level README are in `bench/results_cpu_step{5,6,7}.{md,json}`.
 
 The CUDA backend (`src/cuda/cuda_model.cu`) has the same `Model` interface,
 tree attention included, so the speculative loop and tree drafting run on it
-unchanged. It has been compiled but never run, because there is no GPU where
-it was written. The first run is the test.
+unchanged. Its first run, on a Kaggle T4, passed every f32 test: logits
+match transformers to 1e-4 and greedy, speculative and tree output equal the
+reference. Speculative decoding reached 1.3 to 1.5x on code, edit and json
+(chain of 8 drafts) and lost on chat. The full results, and what changed
+because of them, are in
+[`bench/results_cuda_t4_first_run.md`](bench/results_cuda_t4_first_run.md).
+
+Which weight type to use:
+
+| GPU | Exactness tests | Faster, half the memory |
+|---|---|---|
+| T4, V100 (before Ampere) | `--dtype f32` | `--dtype f16` (tensor cores; bf16 has none here and is slow on multi-row passes) |
+| A100, A10, L4, RTX 30xx/40xx, H100 | `--dtype f32` | `--dtype bf16` or `f16` |
 
 ### One-shot run on Kaggle (free)
 
 `scripts/kaggle_gpu.sh` does the whole GPU batch in one go: it builds for the
-GPU it finds, downloads the models, runs every CUDA test, then benchmarks
-chain vs tree drafting in f32 and bf16. In a Kaggle notebook, under Settings
+GPU it finds, downloads the models, runs every CUDA test, profiles one forward
+pass by number of rows (`specdec_profile`, all three weight types), then
+benchmarks chain vs tree drafting in f32 and the fast 16-bit type for that
+GPU (f16 on a T4). In a Kaggle notebook, under Settings
 pick **Accelerator: GPU T4 x2** and turn **Internet** on, then run one cell:
 
 ```bash
@@ -125,13 +138,14 @@ pick **Accelerator: GPU T4 x2** and turn **Internet** on, then run one cell:
 It takes roughly 30 to 45 minutes. Results go to
 `/kaggle/working/gpu_results/` (also packed as `gpu_results.tar.gz`), with
 `summary.md` holding everything at a glance: the test verdict and any
-failures, the numbers the tests print, and one chain-vs-tree table per
-dtype. The rest is the raw material: `tests_cuda.log` / `.xml`,
-`bench_cuda_*.json`, build and run logs, `nvidia-smi.txt`. Avoid Kaggle's
-P100 option if you can: cuBLAS has no bf16 matmul there, so bf16 tests skip
-and the bf16 benchmark fails. The script also runs on any other Linux machine
-with an NVIDIA GPU; see its header for the knobs (`DTYPES`, `CONFIGS`,
-`MAX_NEW`, `SKIP_TESTS`, `SKIP_BENCH`).
+failures, the numbers the tests print, the per-pass profile, and one
+chain-vs-tree table per dtype. The rest is the raw material:
+`tests_cuda.log` / `.xml`, `profile.md`, `bench_cuda_*.json`, build and run
+logs, `nvidia-smi.txt`. Avoid Kaggle's P100 option if you can: cuBLAS has no
+bf16 matmul there, so bf16 tests skip. The script also runs on any other
+Linux machine with an NVIDIA GPU; see its header for the knobs (`DTYPES`,
+`CONFIGS`, `MAX_NEW`, `PROFILE_ROWS`, `SKIP_TESTS`, `SKIP_PROFILE`,
+`SKIP_BENCH`).
 
 ### By hand
 
@@ -150,8 +164,10 @@ scripts/download_models.sh                                   # 0.5B + 1.5B
 
 The `Cuda*` tests check, in order: the GPU matches the CPU on a tiny random
 model (logits and every layer), batched equals one-at-a-time and rollback
-works, long sequences and chunked attention, cache growth, bf16 weights are
-close, the real models match transformers (f32) and generate the same 64
+works, long sequences and chunked attention, cache growth, 16-bit weights
+match a CPU model with the same rounded weights (and give the same rows fed
+one at a time or batched), the real models match transformers (f32) and
+generate the same 64
 greedy tokens, and speculative greedy on the GPU equals the reference. Then
 the tree tests: `Cuda/TreeBackend.*` runs the same tree checks as the CPU
 (`test_tree_backends.cpp`: every node's logits, keeping a path, growing a
@@ -175,6 +191,10 @@ scripts/download_models.sh ~/models Qwen2.5-7B-Instruct
     --draft ~/models/Qwen2.5-0.5B-Instruct --target ~/models/Qwen2.5-7B-Instruct \
     --ids "$ids" --gamma 4 --max-new 256 --baseline
 
+# cost of one pass by number of rows, per weight type:
+./build/specdec_profile --models ~/models/Qwen2.5-0.5B-Instruct,~/models/Qwen2.5-1.5B-Instruct \
+    --device cuda --dtypes f32,f16,bf16
+
 # chain vs tree drafting over the benchmark prompts (what kaggle_gpu.sh runs):
 ./build/specdec_bench --device cuda --dtype f32 \
     --draft ~/models/Qwen2.5-0.5B-Instruct --target ~/models/Qwen2.5-1.5B-Instruct \
@@ -183,10 +203,12 @@ scripts/download_models.sh ~/models Qwen2.5-7B-Instruct
 
 Notes:
 
-- `--dtype f32` keeps the exactness tests meaningful. `bf16` rounds weights
-  and matmul inputs, so greedy output drifts from the f32 reference after a
-  while, because near-ties between the top two logits can flip. Speculative greedy still equals plain
-  greedy at the same dtype, apart from rare near-ties.
+- `--dtype f32` keeps the exactness tests meaningful. `bf16` and `f16` round
+  weights and matmul inputs, so greedy output drifts from the f32 reference
+  after a while, because near-ties between the top two logits can flip.
+  Speculative greedy still equals plain greedy at the same dtype, apart from
+  near-ties where a batched pass and a 1-row pass round differently (the
+  first T4 run saw this on 4 chat prompts and 1 edit prompt in bf16).
 - Qwen2.5-7B pads its vocabulary to 152064 rows and the 0.5B to 151936. They
   share a tokenizer, and the verifier treats tokens the draft can't produce as
   q = 0.
@@ -194,8 +216,9 @@ Notes:
   one-block-per-(token, head) kernel, and decode launches about 10 small
   kernels per layer. Tree attention is the same kernel reading a different
   list of cache rows (the pre-tree prefix plus the node's ancestors), so a
-  tree costs no more per row than a chain. Profiling with Nsight and fusing
-  kernels come after the first GPU numbers.
+  tree costs no more per row than a chain. Fusing kernels and computing
+  argmax / top-k on the GPU (instead of copying 600 KB logit rows back) are
+  the next steps, guided by `specdec_profile`.
 
 ## Code tour
 
