@@ -115,21 +115,20 @@ and a CUDA backend built on cuBLAS with hand-written kernels for the rest.
 
 ## Quick start
 
-You need CMake 3.20 or newer and a C++20 compiler. On Linux, install OpenBLAS
-and GoogleTest first (`apt install libopenblas-dev libgtest-dev`); on macOS the
-build uses Accelerate and downloads GoogleTest itself.
+You need CMake 3.20+ and a C++20 compiler. On Linux, install OpenBLAS and
+GoogleTest first (`apt install libopenblas-dev libgtest-dev`); on macOS the
+build uses Accelerate.
 
 ```bash
 cd cpp
-cmake -S . -B build
+cmake -S . -B build          # add -DSPECDEC_CUDA=ON for the GPU backend
 cmake --build build -j
-ctest --test-dir build                   # unit tests, a few seconds, no downloads
+ctest --test-dir build       # unit tests, a few seconds
 
-scripts/download_models.sh               # Qwen2.5 0.5B + 1.5B (~4 GB) into ~/models
-./build/specdec_tests                    # adds the real-model checks against transformers
+scripts/download_models.sh   # Qwen2.5 0.5B + 1.5B (~4 GB) into ~/models
 ```
 
-The engine takes token ids; a small Python helper converts text to ids and back
+The engine takes token ids; a small Python helper converts text to ids
 (`pip install transformers`):
 
 ```bash
@@ -138,43 +137,23 @@ ids=$(python ../python/scripts/tokenize_prompt.py "Write a quicksort in C.")
     --target ~/models/Qwen2.5-1.5B-Instruct --ids "$ids" --gamma 4 --baseline
 ```
 
-The tables above come from `specdec_bench`:
-
-```bash
-./build/specdec_bench --draft ~/models/Qwen2.5-0.5B-Instruct \
-    --target ~/models/Qwen2.5-1.5B-Instruct --prompts bench/prompts.json \
-    --configs baseline,model:2,model:4,model:8,ngram:4,combined:4,adaptive-stop,tree:4x2x2 \
-    --out results.json
-```
-
-[`cpp/README.md`](cpp/README.md) covers the build options, the tools, running
-on a GPU and a tour of the code.
+On a GPU, add `--device cuda --dtype f16`. To reproduce the T4 results on a
+free Kaggle notebook, run `cpp/scripts/kaggle_gpu.sh`.
+[`cpp/README.md`](cpp/README.md) covers build options, every tool, GPU setup
+and a tour of the code.
 
 ## Repository layout
 
 | Directory | Contents |
 |---|---|
-| [`cpp/`](cpp) | The engine: model backends, KV cache, drafters, speculative and tree loops, tools, benchmarks and tests. |
+| [`cpp/`](cpp) | The engine: CPU and CUDA backends, KV cache, drafters, speculative and tree loops, tools, benchmarks and tests. |
 | [`python/`](python) | The PyTorch reference: a hand-written speculative loop, acceptance-rate experiments, and the reference logits the C++ engine is tested against. |
 
-## Status and roadmap
+## Next steps
 
-| Step | Status |
-|---|---|
-| 1. Python reference: accept/reject rule by hand, acceptance rates by task | Done |
-| 2. Qwen2 forward pass in C++ (CPU, plus a CUDA backend) | Done; CUDA verified on a T4 in f32 and f16 |
-| 3. Speculative loop, greedy and rejection sampling | Done |
-| 4. Paged KV cache with rollback | Done |
-| 5. N-gram drafter and benchmarks by task | Done |
-| 6. Adaptive γ and draft early stop | Done |
-| 7. Tree drafting with tree attention | Done; exact on CPU and GPU, beats chains on chat and math on a T4 (f16) |
-
-Next:
-
-- A 7B target in bf16, which needs a GPU with at least 24 GB.
+- A 7B target, which needs a GPU with at least 24 GB.
 - Profiling with Nsight and fusing the small per-layer kernels.
 - Batching several sequences over the paged KV cache.
-- Constrained decoding for JSON output.
 
 ## References
 
