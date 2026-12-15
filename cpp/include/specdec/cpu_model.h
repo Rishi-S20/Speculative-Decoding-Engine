@@ -15,6 +15,7 @@
 #include "specdec/config.h"
 #include "specdec/kv_cache.h"
 #include "specdec/model.h"
+#include "specdec/token_tree.h"
 
 namespace specdec {
 
@@ -44,10 +45,11 @@ class CpuModel : public Model {
   Logits forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
                                     std::vector<std::vector<float>>* hidden_states);
 
-  // Token trees (step 7); see Model.
+  // Token trees; see Model.
   bool supports_tree() const override { return true; }
   void begin_tree() override;
-  Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) override;
+  Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents,
+                      int num_logits = -1) override;
   void keep_tree_path(std::span<const int> path) override;
 
   const PagedKvCache& kv_cache() const { return kv_; }
@@ -64,19 +66,15 @@ class CpuModel : public Model {
     std::vector<float> wdown;      // [hidden, intermediate]
   };
 
-  // Tree layout for run(): positions per new token and, in CSR form, the
-  // extra (tree) cache rows each may attend to besides rows < base.
-  struct TreeInput {
-    int base = 0;
-    std::vector<int> positions, offsets, rows;
-  };
-  Logits run(std::span<const int32_t> tokens, const TreeInput* tree, int num_logits,
+  // `tree`: null for an ordinary forward, else where the new tree nodes go
+  // and what they attend to.
+  Logits run(std::span<const int32_t> tokens, const TokenTree::Layout* tree, int num_logits,
              std::vector<std::vector<float>>* hidden_states);
+  // Throws if a token tree with nodes is open (`who` names the caller).
+  void require_no_open_tree(const char* who) const;
 
   ModelConfig cfg_;
-  // Open tree: cache rows >= tree_base_ are tree nodes (-1: no open tree).
-  int tree_base_ = -1;
-  std::vector<int> tree_parents_, tree_depth_;
+  TokenTree tree_;  // when open, cache rows >= tree_.base() are tree nodes
   std::vector<float> embed_;    // [vocab, hidden]
   std::vector<float> norm_;     // [hidden]
   std::vector<float> lm_head_;  // [vocab, hidden]; empty when tied to embed_

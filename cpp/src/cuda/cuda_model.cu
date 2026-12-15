@@ -498,13 +498,14 @@ Logits CudaModel::forward_with_hidden_states(std::span<const int32_t> tokens, in
 
 void CudaModel::begin_tree() { impl_->tree.begin(impl_->cache_len); }
 
-Logits CudaModel::forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) {
+Logits CudaModel::forward_tree(std::span<const int32_t> tokens, std::span<const int> parents,
+                               int num_logits) {
   Impl& m = *impl_;
   if (!m.tree.is_open()) m.tree.begin(m.cache_len);
   if (parents.size() != tokens.size())
     throw std::invalid_argument("CudaModel::forward_tree: need one parent per token");
   const TokenTree::Layout layout = m.tree.layout(parents);
-  Logits out = m.run(tokens, &layout, -1, nullptr);
+  Logits out = m.run(tokens, &layout, num_logits, nullptr);
   m.tree.add(parents);
   return out;
 }
