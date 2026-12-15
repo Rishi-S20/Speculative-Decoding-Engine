@@ -66,14 +66,4 @@ void PagedKvCache::truncate(int len) {
   length_ = len;
 }
 
-KvView PagedKvCache::view(int layer) const {
-  KvView v;
-  v.k = k_pool_[layer].data();
-  v.v = v_pool_[layer].data();
-  v.block_table = table_.data();
-  v.block_size = block_size_;
-  v.kv_dim = kv_dim_;
-  return v;
-}
-
 }  // namespace specdec

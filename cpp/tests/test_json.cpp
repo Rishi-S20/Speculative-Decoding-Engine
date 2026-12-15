@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <string>
 
 #include "specdec/json.h"
 
@@ -44,4 +45,17 @@ TEST(Json, TypeErrorsThrow) {
   EXPECT_THROW(v.at("a").as_number(), std::runtime_error);
   EXPECT_THROW(v.at("b").as_int(), std::runtime_error);
   EXPECT_THROW(v.at("zzz"), std::runtime_error);
+}
+
+TEST(Json, IntegersOutsideInt64AreRejected) {
+  EXPECT_THROW(parse("1e300").as_int(), std::runtime_error);
+  EXPECT_THROW(parse("[1e999]")[0].as_int(), std::runtime_error);  // inf
+  EXPECT_EQ(parse("-9007199254740992").as_int(), -9007199254740992LL);
+}
+
+TEST(Json, SurrogatePairs) {
+  // A valid pair (U+1F600, an emoji) and a high surrogate followed by a plain "A".
+  auto json_string = [](const char* body) { return "\"" + std::string(body) + "\""; };
+  EXPECT_EQ(parse(json_string("\\ud83d\\ude00")).as_string(), "\xF0\x9F\x98\x80");
+  EXPECT_THROW(parse(json_string("\\ud83d\\u0041")), std::runtime_error);
 }
