@@ -20,9 +20,12 @@
 #include "specdec/safetensors.h"
 #include "specdec/speculative.h"
 #include "specdec/tree_speculative.h"
+#include "real_models.h"
 #include "tiny_model.h"
 
 using namespace specdec;
+using specdec::testing::model_dir;
+using specdec::testing::models_dir;
 namespace fs = std::filesystem;
 
 namespace {
@@ -65,12 +68,6 @@ bool bf16_gemm_supported() {
   return ok;
 }
 
-std::string models_dir() {
-  if (const char* e = std::getenv("SPECDEC_MODELS_DIR")) return e;
-  if (const char* h = std::getenv("HOME")) return std::string(h) + "/models";
-  return "models";
-}
-
 }  // namespace
 
 TEST_F(Cuda, TinyModelMatchesCpu) {
@@ -104,7 +101,7 @@ TEST_F(Cuda, BatchedEqualsOneAtATimeAndTruncate) {
 }
 
 // Random feed / rollback walk: GPU logits must equal a fresh CPU model on
-// the current sequence after every feed (step 4 rollback on the GPU).
+// the current sequence after every feed (rollback on the GPU).
 TEST_F(Cuda, RollbackRandomWalkMatchesCpu) {
   auto gpu = tiny_cuda(4, WeightType::F32);
   auto cpu = specdec::testing::tiny_model(4);
@@ -198,7 +195,7 @@ TEST_F(Cuda, Bf16WeightsAreClose) {
 TEST_F(Cuda, QwenMatchesReference) {
   const std::string ref_dir = SPECDEC_REFERENCE_DIR;
   for (std::string role : {"draft", "target"}) {
-    fs::path dir = fs::path(models_dir()) / (role == "draft" ? "Qwen2.5-0.5B-Instruct" : "Qwen2.5-1.5B-Instruct");
+    fs::path dir = model_dir(role);
     if (!fs::exists(dir / "config.json")) GTEST_SKIP() << "models not found under " << models_dir();
     auto m = CudaModel::load(dir.string(), WeightType::F32);
     SafeTensors ref(ref_dir + "/logits_" + role + ".safetensors");
@@ -238,7 +235,7 @@ TEST_F(Cuda, QwenMatchesReference) {
 }
 
 TEST_F(Cuda, SpeculativeGreedyMatchesReference) {
-  fs::path d = fs::path(models_dir()) / "Qwen2.5-0.5B-Instruct", t = fs::path(models_dir()) / "Qwen2.5-1.5B-Instruct";
+  fs::path d = model_dir("draft"), t = model_dir("target");
   if (!fs::exists(d / "config.json") || !fs::exists(t / "config.json")) GTEST_SKIP() << "models not found";
   auto draft = CudaModel::load(d.string(), WeightType::F32);
   auto target = CudaModel::load(t.string(), WeightType::F32);
@@ -263,7 +260,7 @@ TEST_F(Cuda, SpeculativeGreedyMatchesReference) {
 // tokens must get the logits a plain chain forward of its path gets.
 // (Tiny-model tree tests against the CPU are in test_tree_backends.cpp.)
 TEST_F(Cuda, QwenTreeNodesMatchTheirPaths) {
-  fs::path dir = fs::path(models_dir()) / "Qwen2.5-1.5B-Instruct";
+  fs::path dir = model_dir("target");
   if (!fs::exists(dir / "config.json")) GTEST_SKIP() << "models not found under " << models_dir();
   auto m = CudaModel::load(dir.string(), WeightType::F32);
   auto doc = json::parse_file(std::string(SPECDEC_REFERENCE_DIR) + "/reference.json");
@@ -303,7 +300,7 @@ TEST_F(Cuda, QwenTreeNodesMatchTheirPaths) {
 
 // Tree speculative decoding on the GPU gives exactly the reference greedy text.
 TEST_F(Cuda, TreeSpeculativeGreedyMatchesReference) {
-  fs::path d = fs::path(models_dir()) / "Qwen2.5-0.5B-Instruct", t = fs::path(models_dir()) / "Qwen2.5-1.5B-Instruct";
+  fs::path d = model_dir("draft"), t = model_dir("target");
   if (!fs::exists(d / "config.json") || !fs::exists(t / "config.json")) GTEST_SKIP() << "models not found";
   auto draft = CudaModel::load(d.string(), WeightType::F32);
   auto target = CudaModel::load(t.string(), WeightType::F32);

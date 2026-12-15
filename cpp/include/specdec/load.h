@@ -13,7 +13,4 @@ namespace specdec {
 std::unique_ptr<Model> load_model(const std::string& dir, const std::string& device = "cpu",
                                   const std::string& dtype = "f32");
 
-// True if this build was compiled with -DSPECDEC_CUDA=ON.
-bool cuda_built();
-
 }  // namespace specdec

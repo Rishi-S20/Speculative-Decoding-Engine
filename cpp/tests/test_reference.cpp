@@ -23,29 +23,23 @@
 #include "specdec/safetensors.h"
 #include "specdec/speculative.h"
 #include "specdec/tree_speculative.h"
+#include "real_models.h"
 
 using namespace specdec;
+using namespace specdec::testing;
 namespace fs = std::filesystem;
 
 namespace {
 
-std::string models_dir() {
-  if (const char* e = std::getenv("SPECDEC_MODELS_DIR")) return e;
-  if (const char* h = std::getenv("HOME")) return std::string(h) + "/models";
-  return "models";
-}
-
-const std::string kRef = SPECDEC_REFERENCE_DIR;
+const std::string& kRef = kReferenceDir;
 
 // Models are big; load each once for the whole test binary.
 CpuModel* get_model(const std::string& role) {
   static std::map<std::string, std::unique_ptr<CpuModel>> cache;
   auto it = cache.find(role);
   if (it != cache.end()) return it->second.get();
-  std::string name = role == "draft" ? "Qwen2.5-0.5B-Instruct" : "Qwen2.5-1.5B-Instruct";
-  fs::path dir = fs::path(models_dir()) / name;
   std::unique_ptr<CpuModel> m;
-  if (fs::exists(dir / "config.json")) m = CpuModel::load(dir.string());
+  if (have_model(role)) m = CpuModel::load(model_dir(role).string());
   return (cache[role] = std::move(m)).get();
 }
 
@@ -62,8 +56,6 @@ Diff compare(std::span<const float> got, std::span<const float> want) {
   }
   return d;
 }
-
-std::vector<int32_t> to_i32(const std::vector<int64_t>& v) { return {v.begin(), v.end()}; }
 
 class Reference : public ::testing::TestWithParam<std::string> {
  protected:
@@ -93,7 +85,7 @@ TEST_P(Reference, HiddenStatesMatchLayerByLayer) {
     std::vector<float> got = hs[l];
     if (l == cfg.num_layers) {
       // Hugging Face applies the final RMSNorm to the last hidden state.
-      SafeTensorsDir st((fs::path(models_dir()) / (GetParam() == "draft" ? "Qwen2.5-0.5B-Instruct" : "Qwen2.5-1.5B-Instruct")).string());
+      SafeTensorsDir st(model_dir(GetParam()).string());
       auto w = st.to_float("model.norm.weight");
       std::vector<float> normed(got.size());
       ops::rmsnorm(got.data(), w.data(), static_cast<int>(ids.size()), cfg.hidden_size, cfg.rms_norm_eps, normed.data());
@@ -158,9 +150,15 @@ TEST_P(Reference, GreedyGenerationMatchesTransformers) {
   }
 }
 
+INSTANTIATE_TEST_SUITE_P(Qwen, Reference, ::testing::Values("draft", "target"),
+                         [](const auto& info) { return info.param; });
+
 // Target top-5 logits at each of the first 16 generated steps.
-TEST_P(Reference, TopLogitsPerStepMatch) {
-  if (GetParam() != "target") GTEST_SKIP() << "reference has per-step top-5 for the target only";
+// (The reference data has these for the target only.)
+TEST(ReferenceTarget, TopLogitsPerStepMatch) {
+  if (!fs::exists(kRef + "/reference.json")) GTEST_SKIP() << "no reference data";
+  CpuModel* model = get_model("target");
+  if (!model) GTEST_SKIP() << "model not found under " << models_dir();
   auto doc = json::parse_file(kRef + "/reference.json");
   for (const auto& p : doc.at("prompts").as_array()) {
     auto seq = to_i32(p.at("prompt_ids").as_int_vector());
@@ -168,8 +166,8 @@ TEST_P(Reference, TopLogitsPerStepMatch) {
     const auto& steps = p.at("target_top5_per_step").as_array();
     auto gen = to_i32(p.at("target_greedy").as_int_vector());
     seq.insert(seq.end(), gen.begin(), gen.begin() + steps.size());
-    model_->reset();
-    Logits all = model_->forward(seq);
+    model->reset();
+    Logits all = model->forward(seq);
     for (size_t j = 0; j < steps.size(); ++j) {
       auto row = all.row(static_cast<int>(n_prompt - 1 + j));
       auto toks = steps[j].at("tokens").as_int_vector();
@@ -181,10 +179,7 @@ TEST_P(Reference, TopLogitsPerStepMatch) {
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(Qwen, Reference, ::testing::Values("draft", "target"),
-                         [](const auto& info) { return info.param; });
-
-// Step 3 end to end: speculative greedy decoding with the real 0.5B draft and
+// End to end: speculative greedy decoding with the real 0.5B draft and
 // 1.5B target must reproduce the target's greedy output AND accept exactly
 // the same number of drafts in every round as the Python loop did.
 TEST(ReferenceSpeculative, GreedyMatchesPythonRoundByRound) {
@@ -213,9 +208,8 @@ TEST(ReferenceSpeculative, GreedyMatchesPythonRoundByRound) {
   }
 }
 
-// Step 7: tree drafting with the real models must still reproduce the
-// target's greedy output exactly, and should accept at least as many tokens
-// per round as a plain chain of the same depth.
+// Tree drafting with the real models must still reproduce the target's
+// greedy output exactly.
 TEST(ReferenceSpeculative, TreeGreedyMatchesTargetGreedy) {
   if (!fs::exists(kRef + "/reference.json")) GTEST_SKIP() << "no reference data";
   CpuModel* draft = get_model("draft");

@@ -22,11 +22,8 @@ namespace specdec {
 
 enum class DType { F32, F16, BF16, F64, I64, I32, I16, I8, U8, BOOL };
 
-size_t dtype_size(DType d);
-const char* dtype_name(DType d);
-
 struct TensorInfo {
-  DType dtype;
+  DType dtype = DType::F32;
   std::vector<int64_t> shape;
   const std::byte* data = nullptr;  // points into the mapped file
   size_t nbytes = 0;
@@ -73,7 +70,6 @@ class SafeTensorsDir {
   explicit SafeTensorsDir(const std::string& dir);
 
   bool contains(const std::string& name) const { return where_.count(name) != 0; }
-  const TensorInfo& info(const std::string& name) const;
   std::vector<float> to_float(const std::string& name,
                               const std::vector<int64_t>& expected_shape = {}) const;
 

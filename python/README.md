@@ -1,9 +1,8 @@
 # Python reference implementation
 
-Roadmap step 1: speculative decoding in plain PyTorch + Hugging Face
-`transformers`, used to (a) measure how well a small draft model predicts a
-bigger target, and (b) produce reference numbers the C++/CUDA engine must
-match later.
+Speculative decoding in plain PyTorch and Hugging Face `transformers`. It
+measures how well a small draft model predicts a bigger target, and it
+produces the reference data the C++ engine is tested against.
 
 - **Draft:** `Qwen/Qwen2.5-0.5B-Instruct`
 - **Target:** `Qwen/Qwen2.5-1.5B-Instruct`
@@ -29,10 +28,13 @@ Mac, then CUDA, then CPU; force one with `--device cpu`.
 |---|---|
 | `specdec/speculative.py` | **The hand-written loop.** `verify_greedy` and `verify_sample` (the acceptance rules), `CachedModel` (a model + its KV cache with rollback) and `speculative_generate`. Start reading here. |
 | `specdec/models.py` | Loads the model pair, picks the device, applies the chat template. |
-| `specdec/prompts.py` | 5 code, 5 math and 5 chat prompts. |
+| `specdec/prompts.py` | 5 code, 5 math and 5 chat prompts for the scripts below. |
 | `scripts/benchmark_hf.py` | Speed: normal `generate` vs HF's built-in `assistant_model=draft` vs our loop. Also checks all three produce identical tokens. |
 | `scripts/acceptance.py` | Acceptance rate α and tokens per target pass for each task and γ, next to the formula `(1 − α^(γ+1)) / (1 − α)`. |
 | `scripts/save_reference.py` | Writes `reference_data/`: prompt ids, greedy outputs, top-5 logits per step, full logits and per-layer hidden states for checking the C++ engine. |
+| `scripts/tokenize_prompt.py` | Text to token ids (with the chat template) and back, for the C++ tools. |
+| `scripts/make_bench_prompts.py` | Builds `cpp/bench/prompts.json` from HumanEval, GSM8K, MT-Bench and hand-written JSON and edit prompts. |
+| `scripts/common.py` | Shared flags, model setup, timing and result saving. |
 | `tests/test_greedy_exact.py` | Speculative greedy == plain greedy, token for token (and == HF `generate`), across several γ. |
 | `tests/test_sampling_rule.py` | Chi-square tests that rejection sampling reproduces the target distribution exactly, including the bonus token and the full loop. |
 
@@ -68,9 +70,36 @@ A round therefore emits 1 to γ+1 tokens per target pass, instead of exactly 1.
 
 ## Results
 
-See the [top-level README](../README.md#step-1-results) for the tables.
-They were measured on a 4-core cloud CPU in float32; rerun on your Mac
-(`mps`) for your own numbers.
+Measured on a 4-core x86 cloud CPU in float32, greedy, 128 new tokens, 5
+prompts per task (`results/*.json`). Every speculative output matched normal
+greedy decoding token for token.
+
+Mean speedup over normal `generate`, our loop at γ = 4:
+
+| Task | HF assisted generation | Our loop | Our α |
+|---|---|---|---|
+| Code | 1.34× | 1.27× | 0.71–0.94 |
+| Math | 1.17× | 1.24× | 0.63–0.94 |
+| Chat | 0.95× | 0.88× | 0.37–0.61 |
+
+The baseline is about 6 tokens/s for the 1.5B target on this CPU. The C++
+engine runs the same loop faster; see the [top-level README](../README.md#results).
+
+Acceptance with greedy decoding:
+
+| γ | Task | α | Tokens per target pass | Formula `(1 − α^(γ+1)) / (1 − α)` |
+|---|---|---|---|---|
+| 2 | code / math / chat | 0.92 / 0.88 / 0.65 | 2.81 / 2.72 / 2.30 | 2.76 / 2.65 / 2.08 |
+| 4 | code / math / chat | 0.86 / 0.82 / 0.51 | 4.35 / 4.24 / 3.03 | 3.76 / 3.52 / 1.98 |
+| 8 | code / math / chat | 0.78 / 0.71 / 0.32 | 7.03 / 6.53 / 3.56 | 4.04 / 3.31 / 1.48 |
+
+With rejection sampling at temperature 1.0 and γ = 4, α is 0.87 for code,
+0.71 for math and 0.45 for chat.
+
+Measured tokens per pass beat the formula, and the gap widens as γ grows. The
+formula assumes each draft is accepted independently, but acceptances come in
+streaks: most rounds accept either all γ drafts or very few (see
+`accepted_per_round_histogram` in the JSON).
 
 ## Notes and gotchas
 
@@ -85,5 +114,5 @@ They were measured on a 4-core cloud CPU in float32; rerun on your Mac
 - **HF's assisted generation** is not a fixed-γ loop. By default it drafts up
   to 20 tokens but stops drafting early whenever the draft's confidence in
   its next token falls below a threshold (0.4, auto-tuned as it runs), so its
-  draft length adapts to the text. Our loop uses a fixed γ. Closing that gap
-  is roadmap step 6 (adaptive γ).
+  draft length adapts to the text. This loop uses a fixed γ; the C++ engine's
+  `AdaptiveGamma` and draft early stop are its answer to that.

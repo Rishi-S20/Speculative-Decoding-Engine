@@ -40,10 +40,11 @@ class CudaModel : public Model {
   Logits forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
                                     std::vector<std::vector<float>>* hidden_states);
 
-  // Token trees (step 7); see Model. Same semantics as CpuModel's.
+  // Token trees; see Model. Same semantics as CpuModel's.
   bool supports_tree() const override { return true; }
   void begin_tree() override;
-  Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) override;
+  Logits forward_tree(std::span<const int32_t> tokens, std::span<const int> parents,
+                      int num_logits = -1) override;
   void keep_tree_path(std::span<const int> path) override;
 
   size_t weight_bytes() const;

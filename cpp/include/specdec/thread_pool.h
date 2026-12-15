@@ -7,7 +7,8 @@
 // calls, which matters: one generated token does a few hundred parallel
 // loops, and starting threads each time would cost more than the work.
 //
-// Do not call parallel_for from inside a parallel_for body.
+// One caller at a time: parallel_for must not be called from two threads at
+// once, nor from inside a parallel_for body. `fn` must not throw.
 #pragma once
 
 #include <atomic>

@@ -14,6 +14,15 @@ option(SPECDEC_USE_BLAS "Use a BLAS library for matrix multiplies (Accelerate on
 option(SPECDEC_NATIVE "Optimise for this machine's CPU (-march=native / -mcpu=native)" ON)
 option(SPECDEC_BUILD_TESTS "Build the GoogleTest suite" ON)
 option(SPECDEC_CUDA "Build the CUDA backend (needs the CUDA toolkit; NVIDIA GPUs only)" OFF)
+option(SPECDEC_WERROR "Treat compiler warnings as errors (CI turns this on)" OFF)
+
+# -Wall -Wextra -Wpedantic on our own C++ code (library, tools and tests).
+function(specdec_warnings target)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic $<$<BOOL:${SPECDEC_WERROR}>:-Werror>>)
+  endif()
+endfunction()
 
 # ---------------------------------------------------------------- library
 add_library(specdec
@@ -37,19 +46,18 @@ add_library(specdec
   src/token_tree.cpp
 )
 target_include_directories(specdec PUBLIC include)
-target_compile_options(specdec PRIVATE
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-Wall -Wextra -Wpedantic>)
+specdec_warnings(specdec)
 
 find_package(Threads REQUIRED)
 target_link_libraries(specdec PUBLIC Threads::Threads)
 
 if(SPECDEC_NATIVE)
   include(CheckCXXCompilerFlag)
-  check_cxx_compiler_flag("-march=native" HAS_MARCH_NATIVE)
-  check_cxx_compiler_flag("-mcpu=native" HAS_MCPU_NATIVE)
-  if(HAS_MARCH_NATIVE)
+  check_cxx_compiler_flag("-march=native" SPECDEC_HAS_MARCH_NATIVE)
+  check_cxx_compiler_flag("-mcpu=native" SPECDEC_HAS_MCPU_NATIVE)
+  if(SPECDEC_HAS_MARCH_NATIVE)
     target_compile_options(specdec PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
-  elseif(HAS_MCPU_NATIVE)
+  elseif(SPECDEC_HAS_MCPU_NATIVE)
     target_compile_options(specdec PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mcpu=native>)
   endif()
 endif()
@@ -64,7 +72,7 @@ if(SPECDEC_USE_BLAS)
       set(SPECDEC_BLAS_BACKEND "Accelerate")
     endif()
   else()
-    set(BLA_VENDOR OpenBLAS)
+    set(BLA_VENDOR OpenBLAS)  # FindBLAS reads this; prefer OpenBLAS over the reference BLAS
     find_package(BLAS QUIET)
     find_path(CBLAS_INCLUDE_DIR NAMES cblas.h PATH_SUFFIXES openblas)
     if(BLAS_FOUND AND CBLAS_INCLUDE_DIR)
@@ -95,12 +103,11 @@ if(SPECDEC_CUDA)
 endif()
 
 # ---------------------------------------------------------------- tools
-add_executable(specdec_generate tools/generate.cpp)
-target_link_libraries(specdec_generate PRIVATE specdec)
-add_executable(specdec_speculative tools/speculative.cpp)
-target_link_libraries(specdec_speculative PRIVATE specdec)
-add_executable(specdec_bench tools/bench.cpp)
-target_link_libraries(specdec_bench PRIVATE specdec)
+foreach(tool generate speculative bench)
+  add_executable(specdec_${tool} tools/${tool}.cpp)
+  target_link_libraries(specdec_${tool} PRIVATE specdec)
+  specdec_warnings(specdec_${tool})
+endforeach()
 
 # ---------------------------------------------------------------- tests
 if(SPECDEC_BUILD_TESTS)
@@ -118,23 +125,26 @@ if(SPECDEC_BUILD_TESTS)
   endif()
 
   enable_testing()
+  # Real-model tests (test_reference, the Qwen CUDA tests) skip themselves
+  # when the checkpoints are missing; CUDA tests skip without a GPU.
   add_executable(specdec_tests
+    tests/test_cuda.cpp
+    tests/test_gamma.cpp
     tests/test_json.cpp
-    tests/test_safetensors.cpp
-    tests/test_ops.cpp
-    tests/test_tiny_model.cpp
-    tests/test_speculative.cpp
-    tests/test_rollback.cpp
     tests/test_kv_cache.cpp
     tests/test_ngram.cpp
-    tests/test_gamma.cpp
-    tests/test_tree.cpp
-    tests/test_token_tree.cpp
-    tests/test_tree_backends.cpp
+    tests/test_ops.cpp
     tests/test_reference.cpp
-    tests/test_cuda.cpp
+    tests/test_rollback.cpp
+    tests/test_safetensors.cpp
+    tests/test_speculative.cpp
+    tests/test_tiny_model.cpp
+    tests/test_token_tree.cpp
+    tests/test_tree.cpp
+    tests/test_tree_backends.cpp
   )
   target_link_libraries(specdec_tests PRIVATE specdec GTest::gtest_main)
+  specdec_warnings(specdec_tests)
   target_compile_definitions(specdec_tests PRIVATE
     SPECDEC_REFERENCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../python/reference_data")
   include(GoogleTest)

@@ -1,6 +1,5 @@
 torch>=2.4
-transformers>=4.46
-accelerate
+transformers>=4.56  # from_pretrained(dtype=...) needs 4.56+
 safetensors
 pytest
 pyarrow  # only for scripts/make_bench_prompts.py

@@ -4,9 +4,8 @@ For each task, prompt and γ, runs the hand-written speculative loop and
 records:
   α                 = accepted drafts / proposed drafts
   tokens per pass   = tokens emitted per target forward pass
-  predicted         = (1 - α^(γ+1)) / (1 - α), the formula from the plan,
-                      which assumes every draft is accepted independently
-                      with probability α.
+  predicted         = (1 - α^(γ+1)) / (1 - α), which assumes every draft is
+                      accepted independently with probability α.
 
     python scripts/acceptance.py --gammas 2 4 8 --temperature 0
     python scripts/acceptance.py --temperature 1.0      # rejection sampling
@@ -18,7 +17,7 @@ from common import base_parser, save_json, setup
 
 from specdec.models import encode_prompt
 from specdec.prompts import PROMPTS
-from specdec.speculative import speculative_generate
+from specdec.speculative import SpecStats, speculative_generate
 
 
 def predicted_tokens_per_pass(alpha: float, gamma: int) -> float:
@@ -37,26 +36,27 @@ def main():
     summary = []
     for gamma in args.gammas:
         for task, prompts in PROMPTS.items():
-            drafted = accepted = rounds = 0
-            hist = Counter()  # how many drafts were accepted in each round
+            total = SpecStats()  # summed over the task's prompts
             for i, prompt in enumerate(prompts[: args.prompts_per_task]):
                 ids = encode_prompt(tokenizer, prompt, device)[0].tolist()
                 _, s = speculative_generate(draft, target, ids, args.max_new_tokens, gamma=gamma,
                                             temperature=args.temperature, eos_ids=eos_ids, seed=i)
-                drafted += s.drafted
-                accepted += s.accepted
-                rounds += s.rounds
-                hist.update(s.accepted_per_round)
-            alpha = accepted / max(drafted, 1)
+                total.rounds += s.rounds
+                total.drafted += s.drafted
+                total.accepted += s.accepted
+                total.accepted_per_round += s.accepted_per_round
+            alpha = total.acceptance_rate
+            hist = Counter(total.accepted_per_round)  # how many drafts were accepted in each round
             row = {
                 "gamma": gamma, "task": task, "alpha": alpha,
-                "tokens_per_pass": (accepted + rounds) / max(rounds, 1),
+                "tokens_per_pass": total.tokens_per_round,
                 "predicted_tokens_per_pass": predicted_tokens_per_pass(alpha, gamma),
                 "accepted_per_round_histogram": dict(sorted(hist.items())),
             }
             summary.append(row)
             print(f"γ={gamma} {task:5} α={alpha:.3f}  tokens/pass={row['tokens_per_pass']:.2f}  "
-                  f"(formula {row['predicted_tokens_per_pass']:.2f})  accepted-per-round {row['accepted_per_round_histogram']}")
+                  f"(formula {row['predicted_tokens_per_pass']:.2f})  "
+                  f"accepted-per-round {row['accepted_per_round_histogram']}")
 
     tag = "greedy" if args.temperature == 0 else f"t{args.temperature:g}"
     save_json(f"acceptance_{tag}.json", {"args": vars(args), "rows": summary})

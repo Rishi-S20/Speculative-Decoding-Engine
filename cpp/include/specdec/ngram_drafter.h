@@ -42,7 +42,9 @@ class CombinedDrafter : public Drafter {
   void reset() override {
     ngram_.reset();
     fallback_.reset();
+    ngram_rounds = fallback_rounds = 0;
   }
+  // Rounds drafted by each source since the last reset().
   int ngram_rounds = 0, fallback_rounds = 0;
 
  private:

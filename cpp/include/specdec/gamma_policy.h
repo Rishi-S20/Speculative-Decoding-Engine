@@ -1,4 +1,4 @@
-// Choosing γ, the number of tokens to draft per round (roadmap step 6).
+// Choosing γ, the number of tokens to draft per round.
 //
 // The best γ depends on how often drafts are accepted (α) and on how much a
 // draft token costs compared with a target pass, and both change with the
@@ -26,17 +26,6 @@ class GammaPolicy {
   virtual void observe(int drafted, int accepted, double draft_seconds, double target_seconds) = 0;
   // Called when a new generation starts.
   virtual void reset() = 0;
-};
-
-class FixedGamma : public GammaPolicy {
- public:
-  explicit FixedGamma(int gamma) : gamma_(gamma) {}
-  int next_gamma() override { return gamma_; }
-  void observe(int, int, double, double) override {}
-  void reset() override {}
-
- private:
-  int gamma_;
 };
 
 class AdaptiveGamma : public GammaPolicy {
@@ -74,7 +63,6 @@ class AdaptiveGamma : public GammaPolicy {
   double t_draft_ = 0, t_target_ = 0;  // per draft token, per 1-token target pass
   bool have_draft_time_ = false, have_target_time_ = false;
   int rounds_ = 0;
-  int last_gamma_ = 0;
 };
 
 }  // namespace specdec

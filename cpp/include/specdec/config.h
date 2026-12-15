@@ -1,7 +1,6 @@
 // Model hyper-parameters, read from a Hugging Face config.json.
 #pragma once
 
-#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -23,14 +22,11 @@ struct ModelConfig {
   bool attention_bias = true;  // Qwen2 has biases on q/k/v (not on o)
   std::vector<int> eos_token_ids;
 
-  // Query heads that share one key/value head.
-  int group_size() const { return num_heads / num_kv_heads; }
   int q_dim() const { return num_heads * head_dim; }
   int kv_dim() const { return num_kv_heads * head_dim; }
 
   // Reads `<dir>/config.json` (and eos ids from generation_config.json when present).
   static ModelConfig from_dir(const std::string& dir);
-  static ModelConfig from_json_text(const std::string& text);
 
   // Throws std::runtime_error if the values are inconsistent or unsupported.
   void validate() const;

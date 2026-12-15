@@ -22,6 +22,8 @@ class Value {
   Value() : v_(nullptr) {}
   Value(std::nullptr_t) : v_(nullptr) {}
   Value(bool b) : v_(b) {}
+  // Without this, a string literal would pick the bool constructor.
+  Value(const char* s) : v_(std::string(s)) {}
   Value(double d) : v_(d) {}
   Value(std::string s) : v_(std::move(s)) {}
   Value(Array a) : v_(std::make_shared<Array>(std::move(a))) {}
@@ -45,7 +47,6 @@ class Value {
   // Object lookup. `at` throws if the key is missing; `find` returns nullptr.
   const Value& at(std::string_view key) const;
   const Value* find(std::string_view key) const;
-  bool contains(std::string_view key) const { return find(key) != nullptr; }
   // Array index.
   const Value& operator[](size_t i) const { return as_array().at(i); }
   size_t size() const;

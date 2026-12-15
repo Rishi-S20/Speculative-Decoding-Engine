@@ -1,4 +1,5 @@
-"""Bits shared by the scripts: command-line flags and timing."""
+"""Bits shared by the scripts: command-line flags, model setup, timing and
+saving results."""
 
 from __future__ import annotations
 
@@ -14,26 +15,27 @@ from transformers import GenerationConfig
 PYTHON_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PYTHON_DIR))  # so `import specdec` works from anywhere
 
-from specdec.models import DRAFT_MODEL, TARGET_MODEL, load_pair, parse_dtype, pick_device  # noqa: E402
+from specdec.models import DRAFT_MODEL, DTYPES, TARGET_MODEL, load_pair, pick_device  # noqa: E402
 
 RESULTS_DIR = PYTHON_DIR / "results"
 
 
 def base_parser(description: str) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=description)
-    p.add_argument("--device", default=None, help="cpu, mps or cuda (default: best available)")
-    p.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
-    p.add_argument("--draft", default=DRAFT_MODEL)
-    p.add_argument("--target", default=TARGET_MODEL)
-    p.add_argument("--max-new-tokens", type=int, default=128)
-    p.add_argument("--prompts-per-task", type=int, default=5)
-    return p
+    # Raw formatting keeps the usage examples in the scripts' docstrings intact.
+    parser = argparse.ArgumentParser(description=description,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--device", default=None, help="cpu, mps or cuda (default: best available)")
+    parser.add_argument("--dtype", default="float32", choices=DTYPES)
+    parser.add_argument("--draft", default=DRAFT_MODEL)
+    parser.add_argument("--target", default=TARGET_MODEL)
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--prompts-per-task", type=int, default=5)
+    return parser
 
 
 def setup(args):
     device = pick_device(args.device)
-    dtype = parse_dtype(args.dtype)
-    torch.manual_seed(0)
+    dtype = DTYPES[args.dtype]
     print(f"device={device} dtype={dtype}  draft={args.draft}  target={args.target}")
     tokenizer, draft, target = load_pair(device, dtype, args.draft, args.target)
     eos = target.generation_config.eos_token_id
@@ -41,9 +43,10 @@ def setup(args):
     # Qwen's default generation config turns on sampling and a repetition
     # penalty of 1.1. Replace it with a plain one, so HF's `generate` does
     # exactly what our loop does (pure greedy unless we ask otherwise).
+    eos = sorted(eos_ids)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos[0]
     for model in (draft, target):
-        model.generation_config = GenerationConfig(
-            eos_token_id=sorted(eos_ids), pad_token_id=tokenizer.pad_token_id or sorted(eos_ids)[0])
+        model.generation_config = GenerationConfig(eos_token_id=eos, pad_token_id=pad)
     return device, tokenizer, draft, target, eos_ids
 
 

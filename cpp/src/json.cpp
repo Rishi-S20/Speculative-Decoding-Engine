@@ -193,6 +193,7 @@ class Parser {
           if (cp >= 0xD800 && cp <= 0xDBFF && s_.substr(pos_, 2) == "\\u") {
             pos_ += 2;
             uint32_t lo = parse_hex4();
+            if (lo < 0xDC00 || lo > 0xDFFF) fail("bad surrogate pair");
             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
           }
           append_utf8(out, cp);
@@ -220,7 +221,8 @@ double Value::as_number() const {
 }
 int64_t Value::as_int() const {
   double d = as_number();
-  if (d != std::floor(d)) type_error("an integer");
+  // The range check also rejects inf and NaN, which can't be converted.
+  if (!(d >= -0x1p63 && d < 0x1p63) || d != std::floor(d)) type_error("an integer");
   return static_cast<int64_t>(d);
 }
 const std::string& Value::as_string() const {

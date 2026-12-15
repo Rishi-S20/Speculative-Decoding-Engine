@@ -20,7 +20,6 @@ void AdaptiveGamma::reset() {
   t_draft_ = t_target_ = 0;
   have_draft_time_ = have_target_time_ = false;
   rounds_ = 0;
-  last_gamma_ = 0;
 }
 
 double AdaptiveGamma::alpha() const { return acc_ / std::max(acc_ + rej_, 1e-9); }
@@ -42,7 +41,6 @@ int AdaptiveGamma::next_gamma() {
       best = g;
     }
   }
-  last_gamma_ = best;
   return best;
 }
 

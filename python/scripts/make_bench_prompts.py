@@ -28,11 +28,11 @@ from transformers import AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "cpp" / "bench" / "prompts.json"
-HF = "https://huggingface.co/datasets/"
+HF_DATASETS_URL = "https://huggingface.co/datasets/"
 
 
 def fetch(path: str) -> bytes:
-    with urllib.request.urlopen(HF + path) as r:
+    with urllib.request.urlopen(HF_DATASETS_URL + path, timeout=60) as r:
         return r.read()
 
 

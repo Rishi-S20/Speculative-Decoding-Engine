@@ -10,8 +10,9 @@ std::vector<int32_t> NgramDrafter::lookup(std::span<const int32_t> seq, int gamm
   if (gamma <= 0) return {};
   for (int n = std::min(max_ngram, len - 1); n >= std::max(min_ngram, 1); --n) {
     // The key is the last n tokens. Scan earlier start positions from the
-    // most recent backwards (recent context predicts best); the match must
-    // end before the key itself starts so there is a continuation to copy.
+    // most recent backwards (recent context predicts best). A match may
+    // overlap the key, but must start before it so at least one token
+    // follows it to copy.
     const int key = len - n;
     for (int start = key - 1; start >= 0; --start) {
       if (!std::equal(seq.begin() + start, seq.begin() + start + n, seq.begin() + key)) continue;
@@ -40,6 +41,7 @@ Draft NgramDrafter::propose(std::span<const int32_t> seq, int gamma, double temp
 }
 
 Draft CombinedDrafter::propose(std::span<const int32_t> seq, int gamma, double temperature, Rng& rng) {
+  if (gamma <= 0) return {};
   Draft d = ngram_.propose(seq, gamma, temperature, rng);
   if (!d.tokens.empty()) {
     ++ngram_rounds;

@@ -88,7 +88,11 @@ TEST(ModelDrafter, StopsWhenUnsure) {
     EXPECT_EQ(speculative_generate(drafter, *target, prompt, cfg, &st), want) << threshold;
     int longest = 0;
     for (int g : st.gamma_per_round) longest = std::max(longest, g);
-    if (threshold == 0.0) EXPECT_EQ(longest, 6);
-    if (threshold > 1.0) EXPECT_EQ(longest, 1);  // always "unsure": one draft per round
+    if (threshold == 0.0) {
+      EXPECT_EQ(longest, 6);
+    }
+    if (threshold > 1.0) {
+      EXPECT_EQ(longest, 1);  // always "unsure": one draft per round
+    }
   }
 }

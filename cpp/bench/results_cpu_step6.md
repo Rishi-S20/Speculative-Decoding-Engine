@@ -1,3 +1,8 @@
+# CPU benchmark: Adaptive γ and draft early stop
+
+Qwen2.5-0.5B-Instruct drafting for Qwen2.5-1.5B-Instruct on a 4-core x86 CPU (float32, OpenBLAS), greedy, 128 new tokens, 4 prompts per task from `prompts.json`. Every speculative output equals the baseline's. Raw runs: `results_cpu_step6.json`.
+
+`specdec_bench --configs baseline,model:2,model:4,model:8,adaptive,stop:8,adaptive-stop`
 
 | Task | Config | Tokens/s | Speedup | α | Tokens per target pass | Mean γ |
 |---|---|---|---|---|---|---|

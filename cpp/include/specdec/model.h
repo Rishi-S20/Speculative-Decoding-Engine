@@ -1,4 +1,4 @@
-// The interface every model backend implements (CPU now, CUDA next).
+// The interface every model backend implements (CpuModel, CudaModel).
 //
 // A Model owns its weights AND its KV cache. The cache holds the keys and
 // values of every token already fed, so each forward() call only processes
@@ -7,7 +7,7 @@
 //  * forward() accepts several new tokens at once and returns logits for each
 //    of them (the target verifies γ drafts in a single pass);
 //  * truncate_cache() forgets the newest tokens (rolling back rejected
-//    drafts; roadmap step 4).
+//    drafts).
 #pragma once
 
 #include <cstdint>
@@ -33,13 +33,18 @@ struct Logits {
 
 class Model {
  public:
+  Model() = default;
   virtual ~Model() = default;
+  // A model owns gigabytes of weights: never copy one by accident.
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
 
   virtual const ModelConfig& config() const = 0;
 
   // Feed `tokens`, which continue the sequence already in the cache: token i
   // gets position cache_len() + i. Appends them to the cache and returns the
-  // logits of the last `num_logits` of them (all of them when num_logits < 0).
+  // logits of the last `num_logits` of them (all of them when num_logits < 0;
+  // at least 1).
   // Row r predicts the token that FOLLOWS the r-th returned position.
   virtual Logits forward(std::span<const int32_t> tokens, int num_logits = -1) = 0;
 
@@ -51,16 +56,17 @@ class Model {
 
   void reset() { truncate_cache(0); }
 
-  // ---- Token trees (step 7, tree drafting). Optional; the default throws.
+  // ---- Token trees (for tree drafting). Optional; the default throws.
   //
   //   begin_tree()            the next nodes hang off the current cache
-  //   forward_tree(t, p)      add nodes; p[i] = index of node i's parent in
+  //   forward_tree(t, p, k)   add nodes; p[i] = index of node i's parent in
   //                           the tree (all nodes since begin_tree, this call's
   //                           included), or -1 for a child of the last cached
   //                           token. Node i sits at position base + depth and
   //                           attends to the pre-tree cache plus its ancestors,
   //                           so its logits are those of the sequence
-  //                           cache + root..i path. Returns logits per node.
+  //                           cache + root..i path. Returns logits for the
+  //                           last k nodes of this call (all when k < 0).
   //                           Can be called repeatedly to grow the tree.
   //   keep_tree_path(path)    keep one root-to-node path (tree node indices,
   //                           root first) as ordinary cached tokens and drop
@@ -68,7 +74,7 @@ class Model {
   // truncate_cache() also closes an open tree.
   virtual bool supports_tree() const { return false; }
   virtual void begin_tree() { no_tree(); }
-  virtual Logits forward_tree(std::span<const int32_t>, std::span<const int>) { no_tree(); }
+  virtual Logits forward_tree(std::span<const int32_t>, std::span<const int>, int = -1) { no_tree(); }
   virtual void keep_tree_path(std::span<const int>) { no_tree(); }
 
  private:

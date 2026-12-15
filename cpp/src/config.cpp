@@ -1,8 +1,7 @@
 #include "specdec/config.h"
 
+#include <algorithm>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 
 #include "specdec/json.h"
@@ -11,15 +10,14 @@ namespace specdec {
 
 namespace {
 
+// Adds the id or ids in `v` (a number or an array) to `out`, skipping repeats.
 void add_eos(std::vector<int>& out, const json::Value* v) {
   if (!v || v->is_null()) return;
   auto push = [&](int id) {
-    for (int e : out)
-      if (e == id) return;
-    out.push_back(id);
+    if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
   };
   if (v->is_number()) push(static_cast<int>(v->as_int()));
-  if (v->is_array())
+  else if (v->is_array())
     for (const auto& e : v->as_array()) push(static_cast<int>(e.as_int()));
 }
 
@@ -32,7 +30,8 @@ ModelConfig from_value(const json::Value& j) {
   c.num_layers = static_cast<int>(j.at("num_hidden_layers").as_int());
   c.num_heads = static_cast<int>(j.at("num_attention_heads").as_int());
   c.num_kv_heads = static_cast<int>(j.int_or("num_key_value_heads", c.num_heads));
-  c.head_dim = static_cast<int>(j.int_or("head_dim", c.hidden_size / c.num_heads));
+  // (num_heads == 0 is caught by validate(); don't divide by it here.)
+  c.head_dim = static_cast<int>(j.int_or("head_dim", c.num_heads > 0 ? c.hidden_size / c.num_heads : 0));
   c.rms_norm_eps = static_cast<float>(j.number_or("rms_norm_eps", 1e-6));
   c.rope_theta = static_cast<float>(j.number_or("rope_theta", 10000.0));
   c.max_position_embeddings = static_cast<int>(j.int_or("max_position_embeddings", 32768));
@@ -48,12 +47,6 @@ ModelConfig from_value(const json::Value& j) {
 }
 
 }  // namespace
-
-ModelConfig ModelConfig::from_json_text(const std::string& text) {
-  ModelConfig c = from_value(json::parse(text));
-  c.validate();
-  return c;
-}
 
 ModelConfig ModelConfig::from_dir(const std::string& dir) {
   namespace fs = std::filesystem;

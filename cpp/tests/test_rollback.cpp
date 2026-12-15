@@ -1,4 +1,4 @@
-// Step 4: KV cache rollback, tested hard for off-by-one errors.
+// KV cache rollback, tested hard for off-by-one errors.
 //
 // A random walk of "feed k tokens" / "roll back to length L" operations is
 // replayed against a model that keeps its cache, and after every feed the
@@ -7,7 +7,6 @@
 // as a mismatch.
 #include <gtest/gtest.h>
 
-#include <cmath>
 #include <random>
 
 #include "specdec/cached_sequence.h"

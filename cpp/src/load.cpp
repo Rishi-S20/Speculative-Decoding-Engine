@@ -9,23 +9,24 @@
 
 namespace specdec {
 
-bool cuda_built() {
-#ifdef SPECDEC_HAVE_CUDA
-  return true;
-#else
-  return false;
-#endif
-}
-
 std::unique_ptr<Model> load_model(const std::string& dir, const std::string& device,
                                   const std::string& dtype) {
   if (device == "cpu") {
     if (dtype != "f32") throw std::invalid_argument("the CPU backend only supports --dtype f32");
     return CpuModel::load(dir);
   }
-  if (device.rfind("cuda", 0) == 0) {
+  if (device == "cuda" || device.starts_with("cuda:")) {
 #ifdef SPECDEC_HAVE_CUDA
-    int index = device.size() > 5 ? std::stoi(device.substr(5)) : 0;
+    int index = 0;
+    if (device.size() > 5) {
+      size_t used = 0;
+      try {
+        index = std::stoi(device.substr(5), &used);
+      } catch (const std::exception&) {
+      }
+      if (used != device.size() - 5 || index < 0)
+        throw std::invalid_argument("bad device '" + device + "' (use cuda or cuda:N)");
+    }
     WeightType t;
     if (dtype == "f32") t = WeightType::F32;
     else if (dtype == "bf16") t = WeightType::BF16;

@@ -10,9 +10,10 @@ namespace specdec {
 VerifyResult verify_greedy(std::span<const int32_t> drafts, const Logits& target) {
   const int g = static_cast<int>(drafts.size());
   if (target.rows != g + 1) throw std::invalid_argument("verify_greedy: need γ+1 target rows");
-  int n = 0;
-  while (n < g && drafts[n] == ops::argmax(target.row(n))) ++n;
-  return {n, ops::argmax(target.row(n))};
+  for (int n = 0;; ++n) {
+    const int32_t best = ops::argmax(target.row(n));
+    if (n == g || drafts[n] != best) return {n, best};
+  }
 }
 
 VerifyResult verify_sample(std::span<const int32_t> drafts,

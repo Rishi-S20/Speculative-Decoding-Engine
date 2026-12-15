@@ -39,8 +39,6 @@ std::string shape_str(const std::vector<int64_t>& s) {
   return out + "]";
 }
 
-}  // namespace
-
 size_t dtype_size(DType d) {
   switch (d) {
     case DType::F64: case DType::I64: return 8;
@@ -66,6 +64,8 @@ const char* dtype_name(DType d) {
   }
   return "?";
 }
+
+}  // namespace
 
 int64_t TensorInfo::numel() const {
   int64_t n = 1;
@@ -218,7 +218,7 @@ std::vector<float> SafeTensors::to_float(const std::string& name,
   const std::byte* p = t.data;
   switch (t.dtype) {
     case DType::F32:
-      std::memcpy(out.data(), p, n * 4);
+      std::memcpy(out.data(), p, n * sizeof(float));
       break;
     case DType::BF16:
       for (size_t i = 0; i < n; ++i) out[i] = bf16_to_float(load<uint16_t>(p + 2 * i));
@@ -280,10 +280,6 @@ const SafeTensors& SafeTensorsDir::file_for(const std::string& name) const {
   auto it = where_.find(name);
   if (it == where_.end()) throw std::runtime_error("safetensors: no tensor '" + name + "'");
   return files_[it->second];
-}
-
-const TensorInfo& SafeTensorsDir::info(const std::string& name) const {
-  return file_for(name).info(name);
 }
 
 std::vector<float> SafeTensorsDir::to_float(const std::string& name,
