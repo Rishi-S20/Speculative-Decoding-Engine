@@ -1,5 +1,6 @@
 #include "specdec/load.h"
 
+#include <iostream>
 #include <stdexcept>
 
 #include "specdec/cpu_model.h"
@@ -32,6 +33,9 @@ std::unique_ptr<Model> load_model(const std::string& dir, const std::string& dev
     else if (dtype == "bf16") t = WeightType::BF16;
     else if (dtype == "f16") t = WeightType::F16;
     else throw std::invalid_argument("unknown dtype '" + dtype + "' (use f32, bf16 or f16)");
+    if (t == WeightType::BF16 && !CudaModel::fast_bf16(index))
+      std::cerr << "warning: this GPU has no bfloat16 tensor cores, so passes over several tokens "
+                   "(prefill, verifying drafts) run several times slower than with --dtype f16\n";
     return CudaModel::load(dir, t, index);
 #else
     throw std::runtime_error("this build has no CUDA support: configure with -DSPECDEC_CUDA=ON");

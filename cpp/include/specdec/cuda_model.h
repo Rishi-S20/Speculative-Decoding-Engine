@@ -7,7 +7,10 @@
 // Weights can live on the GPU as float32 (exact comparisons against the
 // Python reference; 1.5B needs ~6 GB) or as 16-bit floats (half the memory,
 // needed for a 7B target on a 24 GB card): bfloat16 on Ampere and newer,
-// float16 on older cards (T4, V100), whose tensor cores have no bfloat16.
+// float16 on older cards (T4, V100). Those have no bfloat16 tensor cores, so
+// cuBLAS falls back to a slow kernel for bfloat16 matmuls over more than one
+// row: on a T4, verifying 2-33 tokens took 3-6x as long as decoding one,
+// against 1.0-2.4x with float16 (see cpp/bench/results_cuda_t4.md).
 // Activations, the KV cache and all reductions are float32 either way; only
 // the inputs of each matrix multiply are rounded to the weights' type.
 #pragma once
@@ -32,6 +35,9 @@ class CudaModel : public Model {
                                          int device = 0);
   // True if the CUDA runtime finds at least one GPU.
   static bool device_available();
+  // True if the GPU has bfloat16 tensor cores (compute capability 8.0+). If
+  // not, use WeightType::F16 for 16-bit weights.
+  static bool fast_bf16(int device = 0);
 
   const ModelConfig& config() const override;
   Logits forward(std::span<const int32_t> tokens, int num_logits = -1) override;
