@@ -48,6 +48,11 @@ class CudaModel : public Model {
 
   size_t weight_bytes() const;
 
+  // Attention works through the new tokens in chunks so its score scratch
+  // stays under this many floats (default 64M, 256 MB). Tests lower it to
+  // exercise the chunking on small inputs.
+  void set_attention_scratch_limit(size_t floats);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
