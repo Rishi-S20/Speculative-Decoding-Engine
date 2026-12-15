@@ -19,6 +19,7 @@
 #include "specdec/ops.h"
 #include "specdec/safetensors.h"
 #include "specdec/speculative.h"
+#include "specdec/tree_speculative.h"
 #include "tiny_model.h"
 
 using namespace specdec;
@@ -183,6 +184,72 @@ TEST_F(Cuda, SpeculativeGreedyMatchesReference) {
     EXPECT_EQ(speculative_generate(drafter, *target, prompt, cfg, &st), want) << p.at("task").as_string();
     std::cout << "  " << p.at("task").as_string() << ": alpha " << st.acceptance_rate() << ", "
               << st.tokens_per_second() << " tokens/s\n";
+  }
+}
+
+// Tree attention on the real target: every node of a small tree of real
+// tokens must get the logits a plain chain forward of its path gets.
+// (Tiny-model tree tests against the CPU are in test_tree_backends.cpp.)
+TEST_F(Cuda, QwenTreeNodesMatchTheirPaths) {
+  fs::path dir = fs::path(models_dir()) / "Qwen2.5-1.5B-Instruct";
+  if (!fs::exists(dir / "config.json")) GTEST_SKIP() << "models not found under " << models_dir();
+  auto m = CudaModel::load(dir.string(), WeightType::F32);
+  auto doc = json::parse_file(std::string(SPECDEC_REFERENCE_DIR) + "/reference.json");
+  const auto& p = doc.at("prompts").as_array().at(0);
+  auto pid = p.at("prompt_ids").as_int_vector();
+  std::vector<int32_t> prompt(pid.begin(), pid.end());
+  auto greedy64 = p.at("target_greedy").as_int_vector();
+  // Branch A follows the target's greedy text; branch B starts with another token.
+  const std::vector<int32_t> tokens = {int32_t(greedy64[0]), int32_t(greedy64[1]), int32_t(greedy64[2]),
+                                       int32_t(greedy64[3]), 13, int32_t(greedy64[1])};
+  const std::vector<int> parents = {-1, 0, 1, 1, -1, 4};
+  m->forward(prompt);
+  Logits tree = m->forward_tree(tokens, parents);
+  double worst = 0;
+  for (int i = 0; i < static_cast<int>(tokens.size()); ++i) {
+    std::vector<int32_t> path;
+    for (int a = i; a >= 0; a = parents[a]) path.insert(path.begin(), tokens[a]);
+    m->truncate_cache(static_cast<int>(prompt.size()));
+    Logits chain = m->forward(path, 1);
+    const double d = max_diff(tree.row(i), chain.last());
+    worst = std::max(worst, d);
+    EXPECT_LT(d, 2e-3) << "node " << i;
+    EXPECT_EQ(ops::argmax(tree.row(i)), ops::argmax(chain.last())) << "node " << i;
+  }
+  std::cout << "  tree vs chain logits max |diff| on the 1.5B target: " << worst << "\n";
+
+  // Keep the greedy branch (nodes 0, 1, 2), then decode one more token: the
+  // compacted cache must act like the chain prompt + those three tokens.
+  m->truncate_cache(static_cast<int>(prompt.size()));
+  m->forward_tree(tokens, parents);
+  m->keep_tree_path(std::vector<int>{0, 1, 2});
+  Logits kept = m->forward(std::vector<int32_t>{int32_t(greedy64[3])}, 1);
+  m->truncate_cache(static_cast<int>(prompt.size()));
+  Logits chain = m->forward(std::vector<int32_t>(tokens.begin(), tokens.begin() + 4), 1);
+  EXPECT_LT(max_diff(kept.last(), chain.last()), 2e-3);
+}
+
+// Tree speculative decoding on the GPU gives exactly the reference greedy text.
+TEST_F(Cuda, TreeSpeculativeGreedyMatchesReference) {
+  fs::path d = fs::path(models_dir()) / "Qwen2.5-0.5B-Instruct", t = fs::path(models_dir()) / "Qwen2.5-1.5B-Instruct";
+  if (!fs::exists(d / "config.json") || !fs::exists(t / "config.json")) GTEST_SKIP() << "models not found";
+  auto draft = CudaModel::load(d.string(), WeightType::F32);
+  auto target = CudaModel::load(t.string(), WeightType::F32);
+  auto doc = json::parse_file(std::string(SPECDEC_REFERENCE_DIR) + "/reference.json");
+  for (TreeShape shape : {TreeShape{4, 2, 2}, TreeShape{5, 3, 3}}) {
+    for (const auto& p : doc.at("prompts").as_array()) {
+      auto pid = p.at("prompt_ids").as_int_vector();
+      std::vector<int32_t> prompt(pid.begin(), pid.end());
+      auto want64 = p.at("target_greedy").as_int_vector();
+      std::vector<int32_t> want(want64.begin(), want64.end());
+      TreeDrafter drafter(*draft, shape);
+      SpecStats st;
+      EXPECT_EQ(tree_speculative_generate(drafter, *target, prompt, static_cast<int>(want.size()), {}, &st), want)
+          << p.at("task").as_string() << " tree " << shape.depth << "x" << shape.width << "x" << shape.branch;
+      std::cout << "  tree " << shape.depth << "x" << shape.width << "x" << shape.branch << " "
+                << p.at("task").as_string() << ": " << st.tokens_per_round() << " tokens/round, "
+                << st.tokens_per_second() << " tokens/s\n";
+    }
   }
 }
 
