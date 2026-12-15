@@ -11,7 +11,8 @@ the reference it is checked against.
 | 3. Speculative loop (greedy + rejection sampling) | ✅ same output and same per-round acceptance as the Python loop |
 | 4. KV cache rollback | ✅ paged KV cache on CPU (blocks freed on rollback), fuzz-tested at every block boundary; CUDA keeps a contiguous cache with the same rollback |
 | 5. N-gram drafter + benchmarks by task | ✅ see [Step 5 results](#step-5-results-which-drafter-wins-where) |
-| 6–7. Adaptive γ, advanced | ⏳ |
+| 6. Adaptive γ + draft early stop | ✅ see [Step 6 results](#step-6-results-adaptive-γ) |
+| 7. Advanced | ⏳ |
 
 ## Build and test (Mac or Linux)
 
@@ -124,6 +125,42 @@ What this says about the plan's questions:
   model drafter, so rerun this there.
 - **No fixed γ is best everywhere** (2 for chat, 4 for math, 4–8 for code).
   That's the motivation for step 6, adaptive γ.
+
+### Step 6 results: adaptive γ
+
+Two ways to stop guessing γ by hand:
+
+- **`AdaptiveGamma`** (`gamma_policy.h`) keeps moving averages of α and of
+  the draft and target times. Each round it picks the γ that maximises
+  expected tokens per second, `E(α, γ) / (t_target·(1 + βγ) + γ·t_draft)`.
+- **Draft early stop** (`ModelDrafter(model, stop_below)`): the draft model
+  stops a round as soon as it gives its own token less than 40% probability,
+  like Hugging Face's assisted generation.
+
+Same benchmark as step 5 (greedy, 128 tokens, 4 prompts per task, 4-core
+CPU, 0.5B → 1.5B). It's a separate run, so the fixed-γ numbers moved a few
+percent from step 5 because of timing noise. All 140 outputs again equal
+plain greedy. Full table: `bench/results_cpu_step6.md`.
+
+| Task | Best fixed γ | Fixed γ=4 | Adaptive | Stop at 40%, γ≤8 | Adaptive + stop |
+|---|---|---|---|---|---|
+| Chat | 1.13× (γ=2) | 1.05× | 1.10× | 1.07× | **1.14×** (mean γ 1.4) |
+| Code | **1.58×** (γ=4) | **1.58×** | 1.54× | 1.53× | 1.55× (mean γ 4.7) |
+| Edit | 1.52× (γ=4) | 1.52× | 1.52× | 1.52× | **1.58×** (mean γ 4.5) |
+| JSON | 1.39× (γ=4) | 1.39× | 1.38× | **1.51×** | 1.38× (mean γ 3.9) |
+| Math | **1.34×** (γ=4) | **1.34×** | 1.28× | 1.26× | 1.29× (mean γ 2.8) |
+| Mean | – | 1.38× | 1.36× | 1.38× | **1.39×** |
+
+The answer to the plan's question "does adaptive γ beat the best fixed γ?"
+is **no, it matches it, without being told the task**. Adaptive + stop lands
+within about 4% of the best fixed γ on every task and beats it on chat and
+edit. It also learns the right shape: it drafts about 1.4 tokens a round on
+chat and about 4.7 on code. Fixed γ = 4 happens to be close to optimal for
+4 of the 5 tasks here, so there was little to win on this CPU, and the gaps
+are close to the run-to-run noise (about ±3%). Adaptive γ should matter more
+where the best γ varies more: a GPU, where drafts are relatively cheaper and
+larger γ pays off on easy text, or long answers that switch between
+boilerplate and free text.
 
 ### Generating text
 

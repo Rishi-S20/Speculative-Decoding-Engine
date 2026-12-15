@@ -4,6 +4,7 @@
 //                 --target ~/models/Qwen2.5-1.5B-Instruct \
 //                 --prompts bench/prompts.json --max-new 128 \
 //                 --configs baseline,model:2,model:4,model:8,ngram:4,ngram:8,combined:4 \
+//                           (also: adaptive, stop:8, adaptive-stop: step 6) \
 //                 --out bench/results_cpu.json [--device cuda --dtype bf16] [--tasks code,json]
 //
 // Every config runs greedily on every prompt. Greedy speculative output must
@@ -18,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -32,15 +34,18 @@ using namespace specdec;
 namespace {
 
 struct Config {
-  std::string kind;  // baseline | model | ngram | combined
+  // baseline | model | ngram | combined | adaptive (model drafter, adaptive γ)
+  // | stop (model drafter that stops below 0.4 confidence, max γ given)
+  // | adaptive-stop (both)
+  std::string kind;
   int gamma = 0;
-  std::string name() const { return kind == "baseline" ? kind : kind + ":" + std::to_string(gamma); }
+  std::string name() const { return gamma == 0 ? kind : kind + ":" + std::to_string(gamma); }
 };
 
 struct Run {
   std::string task, config;
   int prompt = 0, tokens = 0, rounds = 0, drafted = 0, accepted = 0;
-  double seconds = 0, draft_seconds = 0;
+  double seconds = 0, draft_seconds = 0, mean_gamma = 0;
   bool matches_baseline = true;
 };
 
@@ -94,8 +99,10 @@ int main(int argc, char** argv) {
   for (const auto& c : split(configs_arg, ',')) {
     auto parts = split(c, ':');
     Config cfg{parts[0], parts.size() > 1 ? std::stoi(parts[1]) : 0};
-    if (cfg.kind != "baseline" && cfg.kind != "model" && cfg.kind != "ngram" && cfg.kind != "combined") usage();
-    if (cfg.kind == "model" || cfg.kind == "combined") need_draft = true;
+    static const std::vector<std::string> kinds = {"baseline", "model", "ngram", "combined",
+                                                   "adaptive", "stop", "adaptive-stop"};
+    if (std::find(kinds.begin(), kinds.end(), cfg.kind) == kinds.end()) usage();
+    if (cfg.kind != "baseline" && cfg.kind != "ngram") need_draft = true;
     configs.push_back(cfg);
   }
   if (configs.empty() || configs[0].kind != "baseline") {
@@ -135,18 +142,25 @@ int main(int argc, char** argv) {
             sc.eos_ids = eos;
             SpecStats st;
             NgramDrafter ngram(target->config().vocab_size);
+            const bool stop = c.kind == "stop" || c.kind == "adaptive-stop";
+            const bool adaptive = c.kind == "adaptive" || c.kind == "adaptive-stop";
             std::unique_ptr<ModelDrafter> md;
-            if (draft) md = std::make_unique<ModelDrafter>(*draft);
+            if (draft) md = std::make_unique<ModelDrafter>(*draft, stop ? 0.4 : 0.0);
+            AdaptiveGamma policy;
+            if (adaptive) sc.gamma_policy = &policy;
+            if (stop && !adaptive && sc.gamma == 0) sc.gamma = 8;
             std::unique_ptr<CombinedDrafter> both;
             if (md) both = std::make_unique<CombinedDrafter>(ngram, *md);
-            Drafter* d = c.kind == "model" ? static_cast<Drafter*>(md.get())
-                         : c.kind == "ngram" ? static_cast<Drafter*>(&ngram)
-                                             : static_cast<Drafter*>(both.get());
+            Drafter* d = c.kind == "ngram"      ? static_cast<Drafter*>(&ngram)
+                         : c.kind == "combined" ? static_cast<Drafter*>(both.get())
+                                                : static_cast<Drafter*>(md.get());
             out = speculative_generate(*d, *target, prompt, sc, &st);
             r.rounds = st.rounds;
             r.drafted = st.drafted;
             r.accepted = st.accepted;
             r.draft_seconds = st.draft_seconds;
+            for (int g : st.gamma_per_round) r.mean_gamma += g;
+            if (st.rounds) r.mean_gamma /= st.rounds;
           }
           r.seconds = now() - t0;
           r.tokens = static_cast<int>(out.size());
@@ -161,7 +175,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- summary: per task and config, totals over prompts
-    struct Agg { double sec = 0, base_sec = 0; int tokens = 0, rounds = 0, drafted = 0, accepted = 0, mismatches = 0; };
+    struct Agg { double sec = 0, base_sec = 0, gamma_rounds = 0; int tokens = 0, rounds = 0, drafted = 0, accepted = 0, mismatches = 0; };
     std::map<std::string, std::map<std::string, Agg>> agg;
     std::map<std::pair<std::string, int>, double> base_time;
     for (const auto& r : runs)
@@ -175,8 +189,9 @@ int main(int argc, char** argv) {
       a.drafted += r.drafted;
       a.accepted += r.accepted;
       a.mismatches += !r.matches_baseline;
+      a.gamma_rounds += r.mean_gamma * r.rounds;
     }
-    std::cout << "\n| Task | Config | Tokens/s | Speedup | α | Tokens per target pass |\n|---|---|---|---|---|---|\n";
+    std::cout << "\n| Task | Config | Tokens/s | Speedup | α | Tokens per target pass | Mean γ |\n|---|---|---|---|---|---|---|\n";
     for (const auto& [task, by_cfg] : agg)
       for (const auto& c : configs) {
         auto it = by_cfg.find(c.name());
@@ -184,10 +199,11 @@ int main(int argc, char** argv) {
         const Agg& a = it->second;
         std::cout << std::fixed << std::setprecision(2) << "| " << task << " | " << c.name() << " | "
                   << a.tokens / a.sec << " | " << a.base_sec / a.sec << "× | ";
-        if (c.kind == "baseline") std::cout << "– | 1.00 |\n";
+        if (c.kind == "baseline") std::cout << "– | 1.00 | – |\n";
         else
           std::cout << (a.drafted ? double(a.accepted) / a.drafted : 0) << " | "
-                    << (a.rounds ? double(a.accepted + a.rounds) / a.rounds : 0) << " |"
+                    << (a.rounds ? double(a.accepted + a.rounds) / a.rounds : 0) << " | "
+                    << (a.rounds ? a.gamma_rounds / a.rounds : 0) << " |"
                     << (a.mismatches ? " ⚠ " + std::to_string(a.mismatches) + " differ" : "") << "\n";
       }
 
@@ -199,7 +215,7 @@ int main(int argc, char** argv) {
         const Run& r = runs[i];
         f << "  {\"task\": \"" << r.task << "\", \"prompt\": " << r.prompt << ", \"config\": \"" << r.config
           << "\", \"tokens\": " << r.tokens << ", \"seconds\": " << r.seconds << ", \"draft_seconds\": "
-          << r.draft_seconds << ", \"rounds\": " << r.rounds << ", \"drafted\": " << r.drafted
+          << r.draft_seconds << ", \"mean_gamma\": " << r.mean_gamma << ", \"rounds\": " << r.rounds << ", \"drafted\": " << r.drafted
           << ", \"accepted\": " << r.accepted << ", \"matches_baseline\": "
           << (r.matches_baseline ? "true" : "false") << "}" << (i + 1 < runs.size() ? "," : "") << "\n";
       }

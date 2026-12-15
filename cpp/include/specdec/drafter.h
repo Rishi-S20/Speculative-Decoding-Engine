@@ -31,14 +31,20 @@ class Drafter {
 };
 
 // Drafts with a small language model that has its own KV cache.
+//
+// stop_below (step 6): after each draft token, stop drafting this round if
+// the draft model gave that token less than this probability. An unsure
+// draft is likely to be rejected, so there's no point drafting past it.
+// 0 disables it (always draft γ tokens).
 class ModelDrafter : public Drafter {
  public:
-  explicit ModelDrafter(Model& model) : cache_(model) {}
+  explicit ModelDrafter(Model& model, double stop_below = 0.0) : cache_(model), stop_below_(stop_below) {}
   Draft propose(std::span<const int32_t> seq, int gamma, double temperature, Rng& rng) override;
   void reset() override { cache_.rollback(0); }
 
  private:
   CachedSequence cache_;
+  double stop_below_;
   std::vector<int32_t> work_;
 };
 
