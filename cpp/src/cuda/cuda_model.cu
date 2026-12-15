@@ -10,6 +10,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -95,18 +96,30 @@ class DeviceBuffer {
   size_t bytes_ = 0;
 };
 
-// Upload a float vector, converting to bf16 if asked.
-DeviceBuffer upload(const std::vector<float>& host, WeightType t) {
-  if (t == WeightType::F32) {
-    DeviceBuffer d(host.size() * sizeof(float));
-    CK(cudaMemcpy(d.as<void>(), host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
-    return d;
-  }
-  std::vector<__nv_bfloat16> tmp(host.size());
-  for (size_t i = 0; i < host.size(); ++i) tmp[i] = __float2bfloat16(host[i]);  // round-to-nearest-even
-  DeviceBuffer d(tmp.size() * sizeof(__nv_bfloat16));
-  CK(cudaMemcpy(d.as<void>(), tmp.data(), tmp.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+template <typename T>
+DeviceBuffer upload_as(const std::vector<T>& host) {
+  DeviceBuffer d(host.size() * sizeof(T));
+  CK(cudaMemcpy(d.as<void>(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
   return d;
+}
+
+// Upload a float vector as weights of type t (rounding to nearest even).
+DeviceBuffer upload(const std::vector<float>& host, WeightType t) {
+  switch (t) {
+    case WeightType::F32:
+      return upload_as(host);
+    case WeightType::BF16: {
+      std::vector<__nv_bfloat16> tmp(host.size());
+      for (size_t i = 0; i < host.size(); ++i) tmp[i] = __float2bfloat16(host[i]);
+      return upload_as(tmp);
+    }
+    case WeightType::F16: {
+      std::vector<__half> tmp(host.size());
+      for (size_t i = 0; i < host.size(); ++i) tmp[i] = __float2half_rn(host[i]);
+      return upload_as(tmp);
+    }
+  }
+  throw std::logic_error("upload: unknown weight type");
 }
 
 DeviceBuffer upload_f32(const std::vector<float>& host) { return upload(host, WeightType::F32); }
@@ -115,6 +128,7 @@ DeviceBuffer upload_f32(const std::vector<float>& host) { return upload(host, We
 
 __device__ inline float to_float(float v) { return v; }
 __device__ inline float to_float(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ inline float to_float(__half v) { return __half2float(v); }
 
 // Sum across one warp, then across the block. `shared` needs 32 floats.
 __device__ float block_sum(float v, float* shared) {
@@ -178,9 +192,17 @@ __global__ void add_kernel(float* x, const float* y, size_t n) {
   if (idx < n) x[idx] += y[idx];
 }
 
+// Round activations to the 16-bit type of the weights, for cuBLAS. float16
+// saturates at ±65504 instead of overflowing to inf, so a rare huge
+// activation is clipped rather than turning the logits into NaN.
 __global__ void to_bf16_kernel(const float* x, __nv_bfloat16* y, size_t n) {
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < n) y[idx] = __float2bfloat16(x[idx]);
+}
+
+__global__ void to_f16_kernel(const float* x, __half* y, size_t n) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) y[idx] = __float2half_rn(fminf(fmaxf(x[idx], -65504.f), 65504.f));
 }
 
 // Split the fused projection qkv [n, Q + 2KV] into q [n, Q] and the cache
@@ -338,7 +360,7 @@ struct CudaModel::Impl {
   size_t max_score_floats = size_t(64) << 20;  // attention scratch cap (see run())
 
   // Activation scratch, grown on demand.
-  DeviceBuffer token_ids, x, h, qkv, q, att, proj, gate_up, act, logits, scores, act_bf16;
+  DeviceBuffer token_ids, x, h, qkv, q, att, proj, gate_up, act, logits, scores, act16;
   // Tree inputs: node positions and the CSR attention lists (TokenTree::Layout),
   // and for keep_tree_path the kept path and a table of the K/V cache buffers.
   DeviceBuffer positions, tree_offsets, tree_rows, path, cache_table;
@@ -357,15 +379,25 @@ struct CudaModel::Impl {
                       xin, CUDA_R_32F, in, &beta, y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F,
                       CUBLAS_GEMM_DEFAULT));
     } else {
-      // bf16 weights: round the activations to bf16 too (cuBLAS wants both
-      // inputs in one type); products are accumulated in float32.
+      // 16-bit weights: round the activations to the same type (cuBLAS wants
+      // both inputs in one type); products are accumulated in float32.
+      // float16 runs on the tensor cores of every GPU since Volta (V100,
+      // T4); bfloat16 only on Ampere (A100, sm_80) and newer, and falls back
+      // to much slower kernels before that.
       const size_t cnt = static_cast<size_t>(n) * in;
-      act_bf16.resize(cnt * sizeof(__nv_bfloat16));
-      to_bf16_kernel<<<blocks_for(cnt, 256), 256>>>(xin, act_bf16.as<__nv_bfloat16>(), cnt);
+      act16.resize(cnt * sizeof(__half));  // same size as __nv_bfloat16
+      cudaDataType_t type;
+      if (wtype == WeightType::BF16) {
+        to_bf16_kernel<<<blocks_for(cnt, 256), 256>>>(xin, act16.as<__nv_bfloat16>(), cnt);
+        type = CUDA_R_16BF;
+      } else {
+        to_f16_kernel<<<blocks_for(cnt, 256), 256>>>(xin, act16.as<__half>(), cnt);
+        type = CUDA_R_16F;
+      }
       CK_LAUNCH();
-      CK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &alpha, w.as<void>(), CUDA_R_16BF, in,
-                      act_bf16.as<void>(), CUDA_R_16BF, in, &beta, y, CUDA_R_32F, out,
-                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+      CK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &alpha, w.as<void>(), type, in,
+                      act16.as<void>(), type, in, &beta, y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F,
+                      CUBLAS_GEMM_DEFAULT));
     }
   }
 
@@ -580,10 +612,17 @@ Logits CudaModel::Impl::run(std::span<const int32_t> tokens, const TokenTree::La
   const CausalRows causal_rows{past};
   const TreeRows node_rows{layout ? tree.base() : 0, tree_offsets.as<int>(), tree_rows.as<int>()};
 
-  if (wtype == WeightType::F32)
-    embed_kernel<float><<<n, 256>>>(embed.as<float>(), token_ids.as<int>(), H, x.as<float>());
-  else
-    embed_kernel<__nv_bfloat16><<<n, 256>>>(embed.as<__nv_bfloat16>(), token_ids.as<int>(), H, x.as<float>());
+  switch (wtype) {
+    case WeightType::F32:
+      embed_kernel<<<n, 256>>>(embed.as<float>(), token_ids.as<int>(), H, x.as<float>());
+      break;
+    case WeightType::BF16:
+      embed_kernel<<<n, 256>>>(embed.as<__nv_bfloat16>(), token_ids.as<int>(), H, x.as<float>());
+      break;
+    case WeightType::F16:
+      embed_kernel<<<n, 256>>>(embed.as<__half>(), token_ids.as<int>(), H, x.as<float>());
+      break;
+  }
   CK_LAUNCH();
 
   auto capture = [&]() {

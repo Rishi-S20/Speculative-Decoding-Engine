@@ -24,6 +24,7 @@ namespace {
 // them to AVX on x86 and to pairs of NEON registers on Apple Silicon, so we
 // get SIMD without writing platform-specific intrinsics.
 typedef float v8f __attribute__((vector_size(32)));
+typedef int32_t v8i __attribute__((vector_size(32)));
 
 inline v8f load8(const float* p) {
   v8f v;
@@ -36,6 +37,40 @@ inline float hsum(v8f v) {
   for (int k = 0; k < 8; ++k) s += v[k];
   return s;
 }
+
+inline v8f splat(float x) { return v8f{x, x, x, x, x, x, x, x}; }
+
+// Lane-wise (a > b ? a : b), as a blend through the comparison mask, because
+// GCC and Clang disagree on ?: for vectors. NaN in a is never taken.
+inline v8f max8(v8f a, v8f b) {
+  const v8i take_a = a > b;
+  return (v8f)(((v8i)a & take_a) | ((v8i)b & ~take_a));
+}
+
+inline float hmax(v8f v) {
+  float m = v[0];
+  for (int k = 1; k < 8; ++k) m = v[k] > m ? v[k] : m;
+  return m;
+}
+
+// e^x for x <= 0, 8 lanes at a time, relative error ~1e-5 (inputs below -87
+// give ~e^-87, i.e. 0 next to any real term). x = n ln 2 + f ln 2 with n an
+// integer and |f| <= 1/2; 2^f is a Taylor polynomial and 2^n goes straight
+// into the exponent bits.
+inline v8f exp8_nonpos(v8f x) {
+  const v8f magic = splat(12582912.f);  // 1.5 * 2^23: adding it rounds to an integer
+  const v8f t = max8(x, splat(-87.f)) * 1.44269504f;  // x / ln 2
+  const v8f r = t + magic;  // the integer n sits in r's low mantissa bits
+  const v8f f = t - (r - magic);
+  const v8f p =
+      1.f + f * (0.693147181f +
+                 f * (0.240226507f + f * (0.0555041087f + f * (0.00961812911f + f * (0.00133335581f + f * 0.000154035304f)))));
+  const v8i scale = (((v8i)r - (v8i)magic) + 127) << 23;  // 2^n as a float's bits
+  return p * (v8f)scale;
+}
+
+// Row length handled per block by argmax and log_sum_exp (a multiple of 8).
+constexpr size_t kBlock = 2048;
 
 // Dot product with two vector accumulators (hides the add latency).
 inline float dot(const float* a, const float* b, int n) {
@@ -281,10 +316,50 @@ void add_inplace(float* x, const float* y, int64_t n) {
 }
 
 int argmax(std::span<const float> x) {
-  int best = 0;
-  for (size_t i = 1; i < x.size(); ++i)
-    if (x[i] > x[best]) best = static_cast<int>(i);
-  return best;
+  // A vocabulary-sized row (150K logits) is scanned once per token, so this
+  // is vectorised: find the block holding the maximum with 8-lane maxima,
+  // then the first index in that block that equals it. An earlier block wins
+  // ties, so the first maximum overall is returned.
+  const size_t n = x.size();
+  float best = -std::numeric_limits<float>::infinity();
+  size_t best_block = 0;
+  for (size_t b = 0; b < n; b += kBlock) {
+    const size_t end = std::min(n, b + kBlock);
+    v8f m = splat(best);
+    size_t i = b;
+    for (; i + 8 <= end; i += 8) m = max8(load8(x.data() + i), m);
+    float block_max = hmax(m);
+    for (; i < end; ++i) block_max = x[i] > block_max ? x[i] : block_max;
+    if (block_max > best) {
+      best = block_max;
+      best_block = b;
+    }
+  }
+  for (size_t i = best_block; i < std::min(n, best_block + kBlock); ++i)
+    if (x[i] == best) return static_cast<int>(i);
+  return 0;  // every value is -inf or NaN
+}
+
+double log_sum_exp(std::span<const float> x) {
+  const size_t n = x.size();
+  if (n == 0) return -std::numeric_limits<double>::infinity();
+  v8f m8 = splat(-std::numeric_limits<float>::infinity());
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) m8 = max8(load8(x.data() + i), m8);
+  float m = hmax(m8);
+  for (; i < n; ++i) m = x[i] > m ? x[i] : m;
+  if (!std::isfinite(m)) return m;  // all -inf (or +inf somewhere)
+  // Sum e^(x - m) <= 1 per term: float lanes within a block, double across blocks.
+  double total = 0;
+  for (size_t b = 0; b < n; b += kBlock) {
+    const size_t end = std::min(n, b + kBlock);
+    v8f s = {};
+    size_t j = b;
+    for (; j + 8 <= end; j += 8) s += exp8_nonpos(load8(x.data() + j) - m);
+    total += hsum(s);
+    for (; j < end; ++j) total += std::exp(double(x[j]) - m);
+  }
+  return m + std::log(total);
 }
 
 }  // namespace specdec::ops

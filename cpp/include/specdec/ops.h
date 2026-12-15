@@ -61,8 +61,14 @@ void attention_tree(const float* q, const KvView& kv, int n, int base, const int
 // x[i] += y[i]
 void add_inplace(float* x, const float* y, int64_t n);
 
-// Index of the largest value (first one on ties, like torch.argmax).
+// Index of the largest value (first one on ties, like torch.argmax). NaNs
+// are skipped; returns 0 if there is no value above -inf.
 int argmax(std::span<const float> x);
+
+// log(sum(exp(x))), computed stably (relative to the max). Uses a fast
+// vectorised exp, accurate to ~1e-5 relative: enough to turn logits into
+// log-probabilities for ranking, not for exact probabilities.
+double log_sum_exp(std::span<const float> x);
 
 // Name of the matmul backend compiled in ("Accelerate", "cblas" or "threaded loop").
 const char* linear_backend();
