@@ -214,27 +214,41 @@ TEST_F(Cuda, TreeWithChunkedAttention) {
 // type, byte order, scaling) would be off by whole logits (they reach ~5).
 // (The old check compared against unrounded f32 weights with a 0.1 bound,
 // which the weight rounding alone already uses up.)
+//
+// The same bound holds for feeding the tokens one at a time against the
+// batch. In f32 those agree to summation order (BatchedEqualsOneAtATime-
+// AndTruncate), but in 16 bits they can differ by up to the rounding error
+// itself: cuBLAS runs one row and many rows through different kernels, so a
+// matmul output can differ in its last f32 bit, and that can round the next
+// matmul's 16-bit input to the neighbouring value. A CPU emulation of exactly
+// that (16-bit inputs, another summation order for one-row calls) over 60
+// seeds gave f16 a median of 0.002 and a max of 0.010, and bf16 usually 5e-7
+// (no input flipped) but up to 0.033; no row's argmax changed. A T4 measured
+// f16 0.004 and bf16 5e-7. A wrong cache row or position would again be off
+// by whole logits.
 TEST_F(Cuda, HalfWeightsMatchRoundedCpu) {
   for (WeightType t : half_types()) {
     const double tol = t == WeightType::BF16 ? 0.15 : 0.03;
+    double worst_vs_cpu = 0, worst_one_by_one = 0;
     for (uint32_t seed : {0u, 1u, 2u}) {
       CpuModel cpu(specdec::testing::tiny_config(), rounded_weights(seed, t));
       auto gpu = tiny_cuda(seed, t);
       Logits want = cpu.forward(kSeq), got = gpu->forward(kSeq);
       const double d = max_diff(got.data, want.data);
       EXPECT_LT(d, tol) << type_name(t) << " seed " << seed;
-      if (seed == 0) std::cout << "  " << type_name(t) << " vs CPU with rounded weights: max |diff| " << d << "\n";
-      // Feeding the tokens one at a time must give the same rows as the batch,
-      // up to float32 summation order: speculative decoding verifies drafts in
-      // batches, so if cuBLAS's 1-row and many-row paths rounded differently,
-      // greedy speculative output would drift from plain greedy.
+      worst_vs_cpu = std::max(worst_vs_cpu, d);
+
       gpu->reset();
       double one_by_one = 0;
       for (size_t i = 0; i < kSeq.size(); ++i)
         one_by_one = std::max(one_by_one, max_diff(gpu->forward(std::span(&kSeq[i], 1)).row(0), got.row(int(i))));
-      EXPECT_LT(one_by_one, 2e-3) << type_name(t) << " seed " << seed;
-      if (seed == 0) std::cout << "  " << type_name(t) << " one token at a time vs batched: max |diff| " << one_by_one << "\n";
+      EXPECT_LT(one_by_one, tol) << type_name(t) << " seed " << seed;
+      worst_one_by_one = std::max(worst_one_by_one, one_by_one);
     }
+    std::cout << "  " << type_name(t) << " vs CPU with rounded weights: max |diff| " << worst_vs_cpu
+              << " (bound " << tol << ", 3 seeds)\n";
+    std::cout << "  " << type_name(t) << " one token at a time vs batched: max |diff| " << worst_one_by_one
+              << " (bound " << tol << ", 3 seeds)\n";
   }
 }
 
