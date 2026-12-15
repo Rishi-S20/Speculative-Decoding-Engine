@@ -25,7 +25,7 @@ namespace {
   std::cerr << "usage: specdec_speculative --draft DIR --target DIR --ids 1,2,3 [--gamma 4]\n"
                "                           [--max-new 128] [--temperature 0] [--seed 0]\n"
                "                           [--baseline] [--no-eos]\n"
-               "                           [--device cpu|cuda] [--dtype f32|bf16]\n";
+               "                           [--device cpu|cuda] [--dtype f32|bf16|f16]\n";
   std::exit(2);
 }
 

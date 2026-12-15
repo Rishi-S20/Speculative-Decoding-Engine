@@ -30,7 +30,8 @@ std::unique_ptr<Model> load_model(const std::string& dir, const std::string& dev
     WeightType t;
     if (dtype == "f32") t = WeightType::F32;
     else if (dtype == "bf16") t = WeightType::BF16;
-    else throw std::invalid_argument("unknown dtype '" + dtype + "' (use f32 or bf16)");
+    else if (dtype == "f16") t = WeightType::F16;
+    else throw std::invalid_argument("unknown dtype '" + dtype + "' (use f32, bf16 or f16)");
     return CudaModel::load(dir, t, index);
 #else
     throw std::runtime_error("this build has no CUDA support: configure with -DSPECDEC_CUDA=ON");

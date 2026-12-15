@@ -8,7 +8,7 @@
 
 namespace specdec {
 
-// device: "cpu" or "cuda" (or "cuda:N"). dtype (CUDA only): "f32" or "bf16".
+// device: "cpu" or "cuda" (or "cuda:N"). dtype (CUDA only): "f32", "bf16" or "f16".
 // Throws if CUDA is asked for but the build has no CUDA support.
 std::unique_ptr<Model> load_model(const std::string& dir, const std::string& device = "cpu",
                                   const std::string& dtype = "f32");
