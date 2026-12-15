@@ -13,11 +13,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 
 #include "specdec/safetensors.h"
+#include "specdec/token_tree.h"
 
 namespace specdec {
 
@@ -26,8 +28,10 @@ namespace {
 // ------------------------------------------------------------------ errors
 
 void check(cudaError_t e, const char* what) {
-  if (e != cudaSuccess)
+  if (e != cudaSuccess) {
+    cudaGetLastError();  // clear it, so a caller that catches this doesn't see it again at the next check
     throw std::runtime_error(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
+  }
 }
 void check(cublasStatus_t s, const char* what) {
   if (s != CUBLAS_STATUS_SUCCESS)
@@ -181,24 +185,26 @@ __global__ void to_bf16_kernel(const float* x, __nv_bfloat16* y, size_t n) {
 
 // Split the fused projection qkv [n, Q + 2KV] into q [n, Q] and the cache
 // rows k_cache/v_cache [past + i, KV], applying RoPE ("rotate half" layout)
-// to q and k. One block per token.
+// to q and k. Token i is rotated for position positions[i], or past + i when
+// positions is null (a plain chain; tree nodes sit at base + depth instead).
+// inv_freq [head_dim / 2] comes from the host, computed exactly as the CPU
+// does. One block per token.
 __global__ void qkv_rope_kernel(const float* qkv, int num_heads, int num_kv_heads, int head_dim,
-                                int past, float theta, float* q, float* k_cache, float* v_cache) {
+                                int past, const int* positions, const float* inv_freq, float* q,
+                                float* k_cache, float* v_cache) {
   const int i = blockIdx.x;
   const int Q = num_heads * head_dim, KV = num_kv_heads * head_dim, half = head_dim / 2;
   const float* row = qkv + static_cast<size_t>(i) * (Q + 2 * KV);
-  const int pos = past + i;
+  const int pos = positions ? positions[i] : past + i;
   float* qi = q + static_cast<size_t>(i) * Q;
-  float* ki = k_cache + static_cast<size_t>(pos) * KV;
-  float* vi = v_cache + static_cast<size_t>(pos) * KV;
+  float* ki = k_cache + static_cast<size_t>(past + i) * KV;
+  float* vi = v_cache + static_cast<size_t>(past + i) * KV;
 
   // Rotate (head, j) pairs of q and k.
   const int pairs = (num_heads + num_kv_heads) * half;
   for (int t = threadIdx.x; t < pairs; t += blockDim.x) {
     const int head = t / half, j = t % half;
-    // Same float32 formula as the CPU code and Hugging Face.
-    const float inv_freq = 1.0f / powf(theta, static_cast<float>(2 * j) / static_cast<float>(head_dim));
-    const float angle = static_cast<float>(pos) * inv_freq;
+    const float angle = static_cast<float>(pos) * inv_freq[j];
     const float c = cosf(angle), s = sinf(angle);
     const float* src;
     float* dst;
@@ -216,19 +222,38 @@ __global__ void qkv_rope_kernel(const float* qkv, int num_heads, int num_kv_head
   for (int t = threadIdx.x; t < KV; t += blockDim.x) vi[t] = row[Q + KV + t];
 }
 
-// Causal grouped-query attention, one block per (token, head).
-// scores: scratch [n_tokens * num_heads, stride] floats.
-// Token i (relative to `first`) is at absolute position past + first + i and
-// attends to positions 0..that position.
-__global__ void attention_kernel(const float* q, const float* k_cache, const float* v_cache,
-                                 int first, int past, int num_heads, int num_kv_heads, int head_dim,
-                                 float* scores, int stride, float* out) {
+// Which cache rows new token i attends to: count(i) of them, the s-th being
+// row(i, s). Plain causal attention sees every row up to its own...
+struct CausalRows {
+  int past;
+  __device__ int count(int i) const { return past + i + 1; }
+  __device__ int row(int, int s) const { return s; }
+};
+
+// ...a tree node sees every row before the tree, then its ancestors and
+// itself (TokenTree::Layout's CSR lists, uploaded to the GPU).
+struct TreeRows {
+  int base;
+  const int* offsets;  // [n + 1]
+  const int* rows;     // [offsets[n]]
+  __device__ int count(int i) const { return base + offsets[i + 1] - offsets[i]; }
+  __device__ int row(int i, int s) const { return s < base ? s : rows[offsets[i] + s - base]; }
+};
+
+// Grouped-query attention over the cache rows `Rows` picks (see above), one
+// block per (token, head). scores: scratch [n_tokens * num_heads, stride]
+// floats, stride >= the longest count(). Tokens are numbered from `first`, so
+// long batches can be split into chunks that fit the scratch.
+template <class Rows>
+__global__ void attention_kernel(const float* q, const float* k_cache, const float* v_cache, int first,
+                                 Rows rows, int num_heads, int num_kv_heads, int head_dim, float* scores,
+                                 int stride, float* out) {
   extern __shared__ float qs[];  // head_dim floats
   __shared__ float red[32];
   const int i = first + blockIdx.x, h = blockIdx.y;
   const int kvh = h / (num_heads / num_kv_heads);
   const int Q = num_heads * head_dim, KV = num_kv_heads * head_dim;
-  const int len = past + i + 1;
+  const int len = rows.count(i);
   const float scale = rsqrtf(static_cast<float>(head_dim));
 
   const float* qi = q + static_cast<size_t>(i) * Q + h * head_dim;
@@ -238,7 +263,7 @@ __global__ void attention_kernel(const float* q, const float* k_cache, const flo
   float* sc = scores + (static_cast<size_t>(blockIdx.x) * num_heads + h) * stride;
   float local_max = -INFINITY;
   for (int s = threadIdx.x; s < len; s += blockDim.x) {
-    const float* ks = k_cache + static_cast<size_t>(s) * KV + kvh * head_dim;
+    const float* ks = k_cache + static_cast<size_t>(rows.row(i, s)) * KV + kvh * head_dim;
     float dot = 0.f;
     for (int d = 0; d < head_dim; ++d) dot += qs[d] * ks[d];
     dot *= scale;
@@ -257,8 +282,25 @@ __global__ void attention_kernel(const float* q, const float* k_cache, const flo
   float* o = out + static_cast<size_t>(i) * Q + h * head_dim;
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
     float acc = 0.f;
-    for (int s = 0; s < len; ++s) acc += sc[s] * v_cache[static_cast<size_t>(s) * KV + kvh * head_dim + d];
+    for (int s = 0; s < len; ++s)
+      acc += sc[s] * v_cache[static_cast<size_t>(rows.row(i, s)) * KV + kvh * head_dim + d];
     o[d] = acc * inv;
+  }
+}
+
+// keep_tree_path: move cache row base + path[d] to base + d, for d in order,
+// in every buffer (each layer's K and V; one block per buffer). path[d] >= d,
+// so a row is always read before a later step overwrites it, as long as the
+// steps run in order, hence the barrier after each one.
+__global__ void keep_path_kernel(float* const* buffers, const int* path, int path_len, int base,
+                                 int row_floats) {
+  float* buf = buffers[blockIdx.x];
+  for (int d = 0; d < path_len; ++d) {
+    const size_t src = static_cast<size_t>(base + path[d]) * row_floats;
+    const size_t dst = static_cast<size_t>(base + d) * row_floats;
+    if (src != dst)  // same for every thread, so all of them reach the barrier
+      for (int t = threadIdx.x; t < row_floats; t += blockDim.x) buf[dst + t] = buf[src + t];
+    __syncthreads();
   }
 }
 
@@ -287,13 +329,19 @@ struct CudaModel::Impl {
   int device = 0;
   cublasHandle_t cublas = nullptr;
   DeviceBuffer embed, norm, lm_head;  // lm_head empty when tied
+  DeviceBuffer inv_freq;              // RoPE frequencies [head_dim / 2]
   std::vector<Layer> layers;
   bool has_bias = false;
   int cache_len = 0, capacity = 0;
   size_t weight_bytes = 0;
+  TokenTree tree;  // the open token tree, if any (cache rows >= tree.base())
+  size_t max_score_floats = size_t(64) << 20;  // attention scratch cap (see run())
 
   // Activation scratch, grown on demand.
-  DeviceBuffer tokens, x, h, qkv, q, att, proj, gate_up, act, logits, scores, act_bf16;
+  DeviceBuffer token_ids, x, h, qkv, q, att, proj, gate_up, act, logits, scores, act_bf16;
+  // Tree inputs: node positions and the CSR attention lists (TokenTree::Layout),
+  // and for keep_tree_path the kept path and a table of the K/V cache buffers.
+  DeviceBuffer positions, tree_offsets, tree_rows, path, cache_table;
 
   ~Impl() {
     if (cublas) cublasDestroy(cublas);
@@ -333,7 +381,20 @@ struct CudaModel::Impl {
     }
     capacity = cap;
   }
+
+  // The forward pass behind forward(), forward_with_hidden_states() and
+  // forward_tree(): feeds `tokens` into cache rows cache_len.., as a chain
+  // (layout == nullptr) or as nodes of the open tree, laid out by `layout`.
+  Logits run(std::span<const int32_t> tokens, const TokenTree::Layout* layout, int num_logits,
+             std::vector<std::vector<float>>* hidden_states);
 };
+
+// Copy a host vector into a device buffer (growing it as needed).
+template <typename T>
+void upload_into(DeviceBuffer& d, const std::vector<T>& host) {
+  d.resize(host.size() * sizeof(T));
+  CK(cudaMemcpy(d.as<void>(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
+}
 
 bool CudaModel::device_available() {
   int n = 0;
@@ -371,6 +432,13 @@ CudaModel::CudaModel(ModelConfig config, const CpuModel::WeightFn& w, WeightType
     return out;
   };
 
+  // RoPE frequencies, with the CPU's formula (ops::rope), so both backends
+  // use bit-identical frequencies (device powf can differ by an ulp).
+  std::vector<float> inv_freq(c.head_dim / 2);
+  for (int j = 0; j < c.head_dim / 2; ++j)
+    inv_freq[j] = 1.0f / std::pow(c.rope_theta, static_cast<float>(2 * j) / static_cast<float>(c.head_dim));
+  m.inv_freq = upload_f32(inv_freq);
+
   m.embed = big(w("model.embed_tokens.weight", {V, H}));
   m.norm = small(w("model.norm.weight", {H}));
   if (!c.tie_word_embeddings) m.lm_head = big(w("lm_head.weight", {V, H}));
@@ -406,11 +474,13 @@ std::unique_ptr<CudaModel> CudaModel::load(const std::string& dir, WeightType wt
 const ModelConfig& CudaModel::config() const { return impl_->cfg; }
 int CudaModel::cache_len() const { return impl_->cache_len; }
 size_t CudaModel::weight_bytes() const { return impl_->weight_bytes; }
+void CudaModel::set_attention_scratch_limit(size_t floats) { impl_->max_score_floats = std::max<size_t>(floats, 1); }
 
 void CudaModel::truncate_cache(int len) {
   if (len < 0 || len > impl_->cache_len)
     throw std::runtime_error("CudaModel::truncate_cache: " + std::to_string(len) + " out of range");
   impl_->cache_len = len;
+  impl_->tree.close();
 }
 
 Logits CudaModel::forward(std::span<const int32_t> tokens, int num_logits) {
@@ -420,47 +490,105 @@ Logits CudaModel::forward(std::span<const int32_t> tokens, int num_logits) {
 Logits CudaModel::forward_with_hidden_states(std::span<const int32_t> tokens, int num_logits,
                                              std::vector<std::vector<float>>* hidden_states) {
   Impl& m = *impl_;
-  const auto& c = m.cfg;
+  if (m.tree.is_open() && m.cache_len > m.tree.base())
+    throw std::runtime_error("CudaModel::forward: a token tree is open; call keep_tree_path() or truncate_cache() first");
+  m.tree.close();
+  return m.run(tokens, nullptr, num_logits, hidden_states);
+}
+
+void CudaModel::begin_tree() { impl_->tree.begin(impl_->cache_len); }
+
+Logits CudaModel::forward_tree(std::span<const int32_t> tokens, std::span<const int> parents) {
+  Impl& m = *impl_;
+  if (!m.tree.is_open()) m.tree.begin(m.cache_len);
+  if (parents.size() != tokens.size())
+    throw std::invalid_argument("CudaModel::forward_tree: need one parent per token");
+  const TokenTree::Layout layout = m.tree.layout(parents);
+  Logits out = m.run(tokens, &layout, -1, nullptr);
+  m.tree.add(parents);
+  return out;
+}
+
+void CudaModel::keep_tree_path(std::span<const int> path) {
+  Impl& m = *impl_;
+  m.tree.check_path(path);
+  const int base = m.tree.base(), kept = static_cast<int>(path.size());
+  // Same compaction as CpuModel::keep_tree_path: node path[d] moves to row
+  // base + d. Its key was rotated for position base + d already.
+  bool moves = false;
+  for (int d = 0; d < kept; ++d) moves |= path[d] != d;
+  if (moves) {
+    CK(cudaSetDevice(m.device));
+    std::vector<float*> buffers;
+    for (auto& L : m.layers) {
+      buffers.push_back(L.k_cache.as<float>());
+      buffers.push_back(L.v_cache.as<float>());
+    }
+    upload_into(m.cache_table, buffers);
+    upload_into(m.path, std::vector<int>(path.begin(), path.end()));
+    keep_path_kernel<<<static_cast<unsigned>(buffers.size()), 256>>>(
+        m.cache_table.as<float*>(), m.path.as<int>(), kept, base, m.cfg.kv_dim());
+    CK_LAUNCH();
+  }
+  m.cache_len = base + kept;
+  m.tree.close();
+}
+
+Logits CudaModel::Impl::run(std::span<const int32_t> tokens, const TokenTree::Layout* layout, int num_logits,
+                            std::vector<std::vector<float>>* hidden_states) {
+  const auto& c = cfg;
   const int n = static_cast<int>(tokens.size());
   if (n == 0) throw std::runtime_error("CudaModel::forward: no tokens");
   if (num_logits < 0 || num_logits > n) num_logits = n;
   for (int32_t t : tokens)
     if (t < 0 || t >= c.vocab_size) throw std::runtime_error("CudaModel::forward: token id out of range");
-  CK(cudaSetDevice(m.device));
+  CK(cudaSetDevice(device));
 
   const int H = c.hidden_size, I = c.intermediate_size, V = c.vocab_size;
   const int Q = c.q_dim(), KV = c.kv_dim(), QKV = Q + 2 * KV;
-  const int past = m.cache_len;
-  m.ensure_capacity(past + n);
+  const int past = cache_len;
+  ensure_capacity(past + n);
 
   const size_t f = sizeof(float);
-  m.tokens.resize(n * sizeof(int));
-  m.x.resize(static_cast<size_t>(n) * H * f);
-  m.h.resize(static_cast<size_t>(n) * H * f);
-  m.qkv.resize(static_cast<size_t>(n) * QKV * f);
-  m.q.resize(static_cast<size_t>(n) * Q * f);
-  m.att.resize(static_cast<size_t>(n) * Q * f);
-  m.proj.resize(static_cast<size_t>(n) * H * f);
-  m.gate_up.resize(static_cast<size_t>(n) * 2 * I * f);
-  m.act.resize(static_cast<size_t>(n) * I * f);
+  token_ids.resize(n * sizeof(int));
+  x.resize(static_cast<size_t>(n) * H * f);
+  h.resize(static_cast<size_t>(n) * H * f);
+  qkv.resize(static_cast<size_t>(n) * QKV * f);
+  q.resize(static_cast<size_t>(n) * Q * f);
+  att.resize(static_cast<size_t>(n) * Q * f);
+  proj.resize(static_cast<size_t>(n) * H * f);
+  gate_up.resize(static_cast<size_t>(n) * 2 * I * f);
+  act.resize(static_cast<size_t>(n) * I * f);
 
-  // Attention scores scratch: process tokens in chunks so it stays <= 64M floats.
+  // Attention scores scratch: process tokens in chunks so it stays within
+  // max_score_floats. No token attends to more than past + n rows (a tree
+  // node sees at most the rows up to its own), so that is the row stride.
   const int total = past + n;
   const size_t per_token = static_cast<size_t>(c.num_heads) * total;
-  const int att_chunk = static_cast<int>(std::max<size_t>(1, std::min<size_t>(n, (size_t(64) << 20) / per_token)));
-  m.scores.resize(per_token * att_chunk * f);
+  const int att_chunk = static_cast<int>(std::max<size_t>(1, std::min<size_t>(n, max_score_floats / per_token)));
+  scores.resize(per_token * att_chunk * f);
 
-  CK(cudaMemcpy(m.tokens.as<int>(), tokens.data(), n * sizeof(int), cudaMemcpyHostToDevice));
-  if (m.wtype == WeightType::F32)
-    embed_kernel<float><<<n, 256>>>(m.embed.as<float>(), m.tokens.as<int>(), H, m.x.as<float>());
+  CK(cudaMemcpy(token_ids.as<int>(), tokens.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+  const int* node_positions = nullptr;
+  if (layout) {
+    upload_into(positions, layout->positions);
+    upload_into(tree_offsets, layout->offsets);
+    upload_into(tree_rows, layout->rows);
+    node_positions = positions.as<int>();
+  }
+  const CausalRows causal_rows{past};
+  const TreeRows node_rows{layout ? tree.base() : 0, tree_offsets.as<int>(), tree_rows.as<int>()};
+
+  if (wtype == WeightType::F32)
+    embed_kernel<float><<<n, 256>>>(embed.as<float>(), token_ids.as<int>(), H, x.as<float>());
   else
-    embed_kernel<__nv_bfloat16><<<n, 256>>>(m.embed.as<__nv_bfloat16>(), m.tokens.as<int>(), H, m.x.as<float>());
+    embed_kernel<__nv_bfloat16><<<n, 256>>>(embed.as<__nv_bfloat16>(), token_ids.as<int>(), H, x.as<float>());
   CK_LAUNCH();
 
   auto capture = [&]() {
     if (!hidden_states) return;
     std::vector<float> host(static_cast<size_t>(n) * H);
-    CK(cudaMemcpy(host.data(), m.x.as<float>(), host.size() * f, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(host.data(), x.as<float>(), host.size() * f, cudaMemcpyDeviceToHost));
     hidden_states->push_back(std::move(host));
   };
   if (hidden_states) hidden_states->clear();
@@ -468,57 +596,70 @@ Logits CudaModel::forward_with_hidden_states(std::span<const int32_t> tokens, in
 
   const unsigned T = 256;
   for (int l = 0; l < c.num_layers; ++l) {
-    auto& L = m.layers[l];
+    auto& L = layers[l];
     // ---- attention block
-    rmsnorm_kernel<<<n, T>>>(m.x.as<float>(), L.attn_norm.as<float>(), H, c.rms_norm_eps, m.h.as<float>());
+    rmsnorm_kernel<<<n, T>>>(x.as<float>(), L.attn_norm.as<float>(), H, c.rms_norm_eps, h.as<float>());
     CK_LAUNCH();
-    m.linear(m.h.as<float>(), n, H, L.wqkv, QKV, m.qkv.as<float>());
-    if (m.has_bias) {
-      add_bias_kernel<<<blocks_for(size_t(n) * QKV, T), T>>>(m.qkv.as<float>(), L.bqkv.as<float>(), n, QKV);
+    linear(h.as<float>(), n, H, L.wqkv, QKV, qkv.as<float>());
+    if (has_bias) {
+      add_bias_kernel<<<blocks_for(size_t(n) * QKV, T), T>>>(qkv.as<float>(), L.bqkv.as<float>(), n, QKV);
       CK_LAUNCH();
     }
-    qkv_rope_kernel<<<n, 128>>>(m.qkv.as<float>(), c.num_heads, c.num_kv_heads, c.head_dim, past,
-                                c.rope_theta, m.q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>());
+    qkv_rope_kernel<<<n, 128>>>(qkv.as<float>(), c.num_heads, c.num_kv_heads, c.head_dim, past, node_positions,
+                                inv_freq.as<float>(), q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>());
     CK_LAUNCH();
     for (int first = 0; first < n; first += att_chunk) {
       const int cnt = std::min(att_chunk, n - first);
-      dim3 grid(cnt, c.num_heads);
-      attention_kernel<<<grid, 128, c.head_dim * sizeof(float)>>>(
-          m.q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>(), first, past, c.num_heads,
-          c.num_kv_heads, c.head_dim, m.scores.as<float>(), total, m.att.as<float>());
+      const dim3 grid(cnt, c.num_heads);
+      const size_t shared = c.head_dim * sizeof(float);
+      if (layout)
+        attention_kernel<<<grid, 128, shared>>>(q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>(),
+                                                first, node_rows, c.num_heads, c.num_kv_heads, c.head_dim,
+                                                scores.as<float>(), total, att.as<float>());
+      else
+        attention_kernel<<<grid, 128, shared>>>(q.as<float>(), L.k_cache.as<float>(), L.v_cache.as<float>(),
+                                                first, causal_rows, c.num_heads, c.num_kv_heads, c.head_dim,
+                                                scores.as<float>(), total, att.as<float>());
       CK_LAUNCH();
     }
-    m.linear(m.att.as<float>(), n, Q, L.wo, H, m.proj.as<float>());
-    add_kernel<<<blocks_for(size_t(n) * H, T), T>>>(m.x.as<float>(), m.proj.as<float>(), size_t(n) * H);
+    linear(att.as<float>(), n, Q, L.wo, H, proj.as<float>());
+    add_kernel<<<blocks_for(size_t(n) * H, T), T>>>(x.as<float>(), proj.as<float>(), size_t(n) * H);
     CK_LAUNCH();
 
     // ---- MLP block (SwiGLU)
-    rmsnorm_kernel<<<n, T>>>(m.x.as<float>(), L.mlp_norm.as<float>(), H, c.rms_norm_eps, m.h.as<float>());
+    rmsnorm_kernel<<<n, T>>>(x.as<float>(), L.mlp_norm.as<float>(), H, c.rms_norm_eps, h.as<float>());
     CK_LAUNCH();
-    m.linear(m.h.as<float>(), n, H, L.wgate_up, 2 * I, m.gate_up.as<float>());
-    silu_mul_kernel<<<blocks_for(size_t(n) * I, T), T>>>(m.gate_up.as<float>(), n, I, m.act.as<float>());
+    linear(h.as<float>(), n, H, L.wgate_up, 2 * I, gate_up.as<float>());
+    silu_mul_kernel<<<blocks_for(size_t(n) * I, T), T>>>(gate_up.as<float>(), n, I, act.as<float>());
     CK_LAUNCH();
-    m.linear(m.act.as<float>(), n, I, L.wdown, H, m.proj.as<float>());
-    add_kernel<<<blocks_for(size_t(n) * H, T), T>>>(m.x.as<float>(), m.proj.as<float>(), size_t(n) * H);
+    linear(act.as<float>(), n, I, L.wdown, H, proj.as<float>());
+    add_kernel<<<blocks_for(size_t(n) * H, T), T>>>(x.as<float>(), proj.as<float>(), size_t(n) * H);
     CK_LAUNCH();
     capture();
   }
-  m.cache_len = past + n;
-
-  // Final norm + lm_head for the last num_logits rows only.
-  const int first = n - num_logits;
-  rmsnorm_kernel<<<num_logits, T>>>(m.x.as<float>() + static_cast<size_t>(first) * H, m.norm.as<float>(), H,
-                                    c.rms_norm_eps, m.h.as<float>());
-  CK_LAUNCH();
-  m.logits.resize(static_cast<size_t>(num_logits) * V * f);
-  m.linear(m.h.as<float>(), num_logits, H, m.lm_head.bytes() ? m.lm_head : m.embed, V, m.logits.as<float>());
 
   Logits out;
   out.rows = num_logits;
   out.vocab = V;
+  if (num_logits == 0) {  // nothing to project; just wait for the layers and check them
+    CK(cudaDeviceSynchronize());
+    cache_len = past + n;
+    return out;
+  }
+
+  // Final norm + lm_head for the last num_logits rows only.
+  const int first = n - num_logits;
+  rmsnorm_kernel<<<num_logits, T>>>(x.as<float>() + static_cast<size_t>(first) * H, norm.as<float>(), H,
+                                    c.rms_norm_eps, h.as<float>());
+  CK_LAUNCH();
+  logits.resize(static_cast<size_t>(num_logits) * V * f);
+  linear(h.as<float>(), num_logits, H, lm_head.bytes() ? lm_head : embed, V, logits.as<float>());
+
   out.data.resize(static_cast<size_t>(num_logits) * V);
   // cudaMemcpy waits for all queued kernels, and reports any error they hit.
-  CK(cudaMemcpy(out.data.data(), m.logits.as<float>(), out.data.size() * f, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(out.data.data(), logits.as<float>(), out.data.size() * f, cudaMemcpyDeviceToHost));
+  // Only now, with every kernel finished without error, do the new rows count.
+  cache_len = past + n;
   return out;
 }
 
