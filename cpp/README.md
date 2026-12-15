@@ -238,8 +238,34 @@ ids=$(python ../python/scripts/tokenize_prompt.py "Write a quicksort in C.")
 ## Running on a rented GPU
 
 The CUDA backend (`src/cuda/cuda_model.cu`) has the same `Model` interface,
-so the speculative loop runs on it unchanged. It has been compiled but never
-run, because there is no GPU where it was written. The first run is the test.
+tree attention included, so the speculative loop and tree drafting run on it
+unchanged. It has been compiled but never run, because there is no GPU where
+it was written. The first run is the test.
+
+### One-shot run on Kaggle (free)
+
+`scripts/kaggle_gpu.sh` does the whole GPU batch in one go: it builds for the
+GPU it finds, downloads the models, runs every CUDA test, then benchmarks
+chain vs tree drafting in f32 and bf16. In a Kaggle notebook, under Settings
+pick **Accelerator: GPU T4 x2** and turn **Internet** on, then run one cell:
+
+```bash
+!git clone --depth 1 https://github.com/Rishi-S20/Speculative-Decoding-Engine
+!bash Speculative-Decoding-Engine/cpp/scripts/kaggle_gpu.sh
+```
+
+It takes roughly 30 to 45 minutes. Results go to
+`/kaggle/working/gpu_results/` (also packed as `gpu_results.tar.gz`), with
+`summary.md` holding everything at a glance: the test verdict and any
+failures, the numbers the tests print, and one chain-vs-tree table per
+dtype. The rest is the raw material: `tests_cuda.log` / `.xml`,
+`bench_cuda_*.json`, build and run logs, `nvidia-smi.txt`. Avoid Kaggle's
+P100 option if you can: cuBLAS has no bf16 matmul there, so bf16 tests skip
+and the bf16 benchmark fails. The script also runs on any other Linux machine
+with an NVIDIA GPU; see its header for the knobs (`DTYPES`, `CONFIGS`,
+`MAX_NEW`, `SKIP_TESTS`, `SKIP_BENCH`).
+
+### By hand
 
 Any NVIDIA card from the T4 up works. A 24 GB card (RTX 4090, L4, A10) fits
 the 7B target in bf16. On RunPod, Lambda, Vast.ai or Colab, pick an image with
@@ -248,7 +274,7 @@ the CUDA toolkit (any `*-devel` CUDA 12 image), then:
 ```bash
 git clone https://github.com/Rishi-S20/Speculative-Decoding-Engine && cd Speculative-Decoding-Engine/cpp
 apt-get update && apt-get install -y cmake libopenblas-dev     # if missing
-cmake -S . -B build -DSPECDEC_CUDA=ON          # add -DCMAKE_CUDA_ARCHITECTURES=89 (4090/L4) or 86 (A10/3090) to build faster
+cmake -S . -B build -DSPECDEC_CUDA=ON          # add -DCMAKE_CUDA_ARCHITECTURES=75 (T4), 89 (4090/L4) or 86 (A10/3090) to build faster
 cmake --build build -j
 scripts/download_models.sh                                   # 0.5B + 1.5B
 ./build/specdec_tests --gtest_filter='Cuda*'                 # GPU vs CPU and vs transformers
@@ -256,11 +282,16 @@ scripts/download_models.sh                                   # 0.5B + 1.5B
 
 The `Cuda*` tests check, in order: the GPU matches the CPU on a tiny random
 model (logits and every layer), batched equals one-at-a-time and rollback
-works, long sequences, bf16 weights are close, the real models match
-transformers (f32) and generate the same 64 greedy tokens, and speculative
-greedy on the GPU equals the reference. If something fails, the earliest
-failing test points at the problem, and `TinyModel*`-style comparisons say
-which layer.
+works, long sequences and chunked attention, cache growth, bf16 weights are
+close, the real models match transformers (f32) and generate the same 64
+greedy tokens, and speculative greedy on the GPU equals the reference. Then
+the tree tests: `Cuda/TreeBackend.*` runs the same tree checks as the CPU
+(`test_tree_backends.cpp`: every node's logits, keeping a path, growing a
+tree, a random feed/tree/rollback walk, tree speculative output equal to
+greedy), each against a fresh CPU model, and `Cuda.Qwen*Tree*` /
+`Cuda.TreeSpeculative*` repeat that on the real models. If something fails,
+the earliest failing test points at the problem, and `TinyModel*`-style
+comparisons say which layer.
 
 Then measure:
 
@@ -275,6 +306,11 @@ scripts/download_models.sh ~/models Qwen2.5-7B-Instruct
 ./build/specdec_speculative --device cuda --dtype bf16 \
     --draft ~/models/Qwen2.5-0.5B-Instruct --target ~/models/Qwen2.5-7B-Instruct \
     --ids "$ids" --gamma 4 --max-new 256 --baseline
+
+# chain vs tree drafting over the benchmark prompts (what kaggle_gpu.sh runs):
+./build/specdec_bench --device cuda --dtype f32 \
+    --draft ~/models/Qwen2.5-0.5B-Instruct --target ~/models/Qwen2.5-1.5B-Instruct \
+    --prompts bench/prompts.json --configs baseline,model:4,tree:4x1x1,tree:4x2x2,tree:6x4x4
 ```
 
 Notes:
@@ -287,8 +323,11 @@ Notes:
   share a tokenizer, and the verifier treats tokens the draft can't produce as
   q = 0.
 - This first version aims to be correct, not fast. Attention is a simple
-  one-block-per-head kernel, and decode launches about 10 small kernels per
-  layer. Profiling with Nsight and fusing kernels is step 7.
+  one-block-per-(token, head) kernel, and decode launches about 10 small
+  kernels per layer. Tree attention is the same kernel reading a different
+  list of cache rows (the pre-tree prefix plus the node's ancestors), so a
+  tree costs no more per row than a chain. Profiling with Nsight and fusing
+  kernels come after the first GPU numbers.
 
 ## Code tour
 
